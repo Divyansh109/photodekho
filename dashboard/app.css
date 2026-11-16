@@ -1,4 +1,4 @@
-/* Photo sorter: page layout. Colours, type and controls come from tokens.css + components.css. */
+/* Claude Photo Organizer: page layout. Colours, type and controls come from tokens.css + components.css. */
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
 html, body { margin: 0; height: 100%; }

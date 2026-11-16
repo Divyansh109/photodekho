@@ -1,4 +1,4 @@
-# Photo sorter: instructions for the agent
+# Claude Photo Organizer: instructions for the agent
 
 This repo sorts a camera roll into folders, finds duplicates, and shows it all on a local dashboard. The person you're helping has probably never used Claude Code or a terminal. Do the technical work yourself, keep messages short, and use plain words ("folder", not "directory").
 
@@ -11,15 +11,15 @@ This repo sorts a camera roll into folders, finds duplicates, and shows it all o
 
 ## When someone gives you this repo's link (the usual case)
 
-They pasted something like "set up https://github.com/WsCube/organizer". Do this without asking:
+They pasted something like "set up https://github.com/operationsteamwscube-pixel/claude-photo-organizer". Do this without asking:
 
-1. **Download it.** If you're not already inside this repo: `git clone https://github.com/WsCube/organizer.git ~/organizer` (if that folder exists, `git -C ~/organizer pull` instead), then work from that folder.
+1. **Download it.** If you're not already inside this repo: `git clone https://github.com/operationsteamwscube-pixel/claude-photo-organizer.git ~/claude-photo-organizer` (if that folder exists, `git -C ~/claude-photo-organizer pull` instead), then work from that folder.
 2. **Set up.** Run `./setup.sh`. If Python is missing, ask them to run `xcode-select --install` and wait. If ffmpeg is missing and `brew` exists, offer `brew install ffmpeg` (videos just get grey previews without it).
 3. **Open the dashboard.** Run `./start.sh` in the background (it keeps running and opens the browser at http://127.0.0.1:8765).
 4. **Tell them, in about three lines:**
    - The dashboard is open in their browser.
    - Click **Choose folder** and pick their photos (a Google Takeout or Apple Photos export, or any folder), then pick where the sorted copies go, then **Start sorting**.
-   - It runs by itself and shows progress. Folders can be changed under **Advanced**. To open it again later: double-click `Open Photo Sorter.command` in `~/organizer`, or ask you to "open my photo sorter".
+   - It runs by itself and shows progress. Folders can be changed under **Advanced**. To open it again later: double-click `Open Claude Photo Organizer.command` in `~/claude-photo-organizer`, or ask you to "open my Claude Photo Organizer".
 5. Stay available. If they ask questions, answer from what you see in `dashboard/data/` and the server's `/api/state`.
 
 If they don't have an export yet, explain:

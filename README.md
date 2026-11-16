@@ -1,4 +1,4 @@
-# Organizer
+# Claude Photo Organizer
 
 Point Claude at your camera roll. It looks at every photo and video, sorts them into folders, finds your duplicates, and you watch it happen on a live dashboard on your own laptop.
 
@@ -20,7 +20,7 @@ You need a Mac and a Claude plan. Windows and Linux work too, with a few less co
 **2. Paste this to Claude:**
 
 ```
-Set up and open https://github.com/WsCube/organizer
+Set up and open https://github.com/operationsteamwscube-pixel/claude-photo-organizer
 ```
 
 Claude downloads it, sets it up and opens the dashboard in your browser.
@@ -44,8 +44,8 @@ It shows how long it usually takes, then sorts on its own while you watch every 
 
 The dashboard lives at **http://127.0.0.1:8765** while it's running. To open it again later, either:
 
-- double-click **Open Photo Sorter.command** in the `organizer` folder (it's in your home folder), or
-- tell Claude "open my photo sorter".
+- double-click **Open Claude Photo Organizer.command** in the `claude-photo-organizer` folder (it's in your home folder), or
+- tell Claude "open my Claude Photo Organizer".
 
 Press **New sort** to sort a different folder, or send the copies somewhere else.
 

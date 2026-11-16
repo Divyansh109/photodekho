@@ -1,4 +1,4 @@
-/* Photo sorter dashboard. Plain JS, no build step.
+/* Claude Photo Organizer dashboard. Plain JS, no build step.
    States: setup (choose folders) -> running (live sort) -> done (results, replay).
    ?demo   the fake camera roll in demo/      ?d=20  replay length in seconds      ?auto  replay by itself */
 const params = new URLSearchParams(location.search);
