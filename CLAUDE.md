@@ -11,9 +11,9 @@ This repo sorts a camera roll into folders, finds duplicates, and shows it all o
 
 ## When someone gives you this repo's link (the usual case)
 
-They pasted something like "set up https://github.com/operationsteamwscube-pixel/claude-photo-organizer". Do this without asking:
+They pasted something like "set up https://github.com/operationsteamwscube-pixel/Claude-Photo-Organizer-". Do this without asking:
 
-1. **Download it.** If you're not already inside this repo: `git clone https://github.com/operationsteamwscube-pixel/claude-photo-organizer.git ~/claude-photo-organizer` (if that folder exists, `git -C ~/claude-photo-organizer pull` instead), then work from that folder.
+1. **Download it.** If you're not already inside this repo: `git clone https://github.com/operationsteamwscube-pixel/Claude-Photo-Organizer-.git ~/claude-photo-organizer` (if that folder exists, `git -C ~/claude-photo-organizer pull` instead), then work from that folder.
 2. **Set up.** Run `./setup.sh`. If Python is missing, ask them to run `xcode-select --install` and wait. If ffmpeg is missing and `brew` exists, offer `brew install ffmpeg` (videos just get grey previews without it).
 3. **Open the dashboard.** Run `./start.sh` in the background (it keeps running and opens the browser at http://127.0.0.1:8765).
 4. **Tell them, in about three lines:**

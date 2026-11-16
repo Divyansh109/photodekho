@@ -20,7 +20,7 @@ You need a Mac and a Claude plan. Windows and Linux work too, with a few less co
 **2. Paste this to Claude:**
 
 ```
-Set up and open https://github.com/operationsteamwscube-pixel/claude-photo-organizer
+Set up and open https://github.com/operationsteamwscube-pixel/Claude-Photo-Organizer-
 ```
 
 Claude downloads it, sets it up and opens the dashboard in your browser.
