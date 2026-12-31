@@ -1,64 +1,48 @@
-# Claude Photo Organizer: instructions for the agent
+# Claude Photo Organizer — Agent Instructions
 
-This repo sorts a camera roll into folders, finds duplicates, and shows it all on a local dashboard. The person you're helping has probably never used Claude Code or a terminal. Do the technical work yourself, keep messages short, and use plain words ("folder", not "directory").
+This repository (`https://github.com/Divyansh109/Claude-Photo-Organizer-`) organizes one or more photo/video folders into categorized folders, detects cross-folder duplicates, groups photos by **local face recognition (`By person`)**, and displays everything in a live local dashboard at `http://127.0.0.1:8765`.
 
 ## Ground rules (never break these)
 
-1. **Never move, rename or delete the user's original photos.** The tool only reads them and makes sorted copies. If they want duplicates deleted, show them `duplicates.csv` and let them do it.
-2. **Ask before anything that costs money.** Jev (TypeSafe) is billed per file. Run `label_jev.py --estimate`, show the files and tokens, and wait for a yes.
-3. **Keep their photos private.** Never commit anything in `dashboard/data/`, `dashboard/peek/`, `work/` or `.env`.
-4. One question at a time, with numbered options they can answer with a number.
+1. **Never move, rename, or delete the user's original photos.** All sorting, face grouping, renaming, and dashboard deletes operate strictly on **copies** inside the separate sorted output folder.
+2. **Ask before anything that costs money.** Jev (`scripts/label_jev.py`) is billed per file. Run `--estimate` first and wait for explicit confirmation.
+3. **Keep user data private.** Never commit `dashboard/data/`, `dashboard/peek/`, `work/` (including `work/config.json`), `models/*.onnx`, `.venv/`, `start.log`, or `.env`.
+4. **Test locally before pushing.** Verify syntax (`py_compile`, `node --check`) and API/UI behavior before pushing commits.
 
-## When someone gives you this repo's link (the usual case)
+## Setup & Launch
 
-They pasted something like "set up https://github.com/operationsteamwscube-pixel/Claude-Photo-Organizer-". Do this without asking:
+### Windows (PowerShell)
+```powershell
+git clone https://github.com/Divyansh109/Claude-Photo-Organizer-.git
+cd Claude-Photo-Organizer-
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe run.py   # or scripts\server.py
+```
 
-1. **Download it.** If you're not already inside this repo: `git clone https://github.com/operationsteamwscube-pixel/Claude-Photo-Organizer-.git ~/claude-photo-organizer` (if that folder exists, `git -C ~/claude-photo-organizer pull` instead), then work from that folder.
-2. **Set up.** Run `./setup.sh`. If Python is missing, ask them to run `xcode-select --install` and wait. If ffmpeg is missing and `brew` exists, offer `brew install ffmpeg` (videos just get grey previews without it).
-3. **Open the dashboard.** Run `./start.sh` in the background (it keeps running and opens the browser at http://127.0.0.1:8765).
-4. **Tell them, in about three lines:**
-   - The dashboard is open in their browser.
-   - Click **Choose folder** and pick their photos (a Google Takeout or Apple Photos export, or any folder), then pick where the sorted copies go, then **Start sorting**.
-   - It runs by itself and shows progress. Folders can be changed under **Advanced**. To open it again later: double-click `Open Claude Photo Organizer.command` in `~/claude-photo-organizer`, or ask you to "open my Claude Photo Organizer".
-5. Stay available. If they ask questions, answer from what you see in `dashboard/data/` and the server's `/api/state`.
+### macOS / Linux
+```bash
+./setup.sh
+./start.sh
+```
 
-If they don't have an export yet, explain:
-- **Google Photos:** takeout.google.com, select only Google Photos, download, unzip into one folder.
-- **iPhone / Apple Photos:** in Photos on the Mac, select all, File > Export > Export Unmodified Originals, into a new folder.
-Never read `Photos Library.photoslibrary` directly.
+## Key Capabilities & Scripts
 
-## What the dashboard does by itself
+| Area | Files | Notes |
+|---|---|---|
+| Interactive launcher | `run.py` | Prompts for 1+ folders and output folder, starts server, opens browser |
+| Dashboard server & API | `scripts/server.py` | Native folder picker (`/api/pick`), multi-folder `/api/peek` & `/api/sort`, `/api/connect`, `/api/rename-person`, safe copy-only `/api/delete` |
+| Multi-folder scan | `scripts/scan.py` | Accepts `sources` (`nargs="+"`), skips ` (sorted)` dirs, read-only |
+| Duplicates | `scripts/dupes.py` | Exact (`sha256`) + near-duplicate (`phash` + pixel check) across all folders |
+| CLI labeling | `scripts/label_claude.py` | Uses Antigravity (`agy`) by default when available (with local `work/agy_settings_override.json` if `modelProvider="gemini"` has no `GEMINI_API_KEY`), or Claude (`LABEL_BACKEND=claude`) |
+| Local open-source labeling | `scripts/label_local.py` | `--backend ollama` (`num_ctx: 1024`, `keep_alive: 10m`, HTTP 500 retry with `num_ctx: 512`) or `--backend clip` (`requirements-clip.txt`) |
+| Apply sorted copies | `scripts/apply.py` | Guards against output inside any source folder; writes `sorted.csv` and `duplicates.csv` |
+| Face recognition | `scripts/faces.py` | OpenCV YuNet + SFace (auto-downloads ONNX models into `models/`), writes `By Person/`, `people_guide.jpg`, `faces.csv`, `dashboard/data/faces.json` |
+| Dashboard UI | `dashboard/index.html`, `app.js`, `app.css` | **Connect AI** modal, multi-folder queue, **Folders / By person** views, avatar strip, inline rename, copy-only delete buttons & confirm modals |
 
-**Start sorting** runs everything in order and shows live progress, a timer and a time estimate:
+## Troubleshooting
 
-1. Scan: inventory, sha256, 256px previews plus 72px copies for the animation (skipped if the same folder was already scanned).
-2. Duplicates: identical files and look-alikes (bursts, re-saved screenshots).
-3. Labels: `scripts/label_claude.py` runs `claude -p` in the background, 4 at a time, about 90 files per call, using the person's own Claude plan. Under **Advanced** they can pick Jev instead.
-4. Build folders: copies into `<their folder> (sorted)` or wherever they chose.
-
-Photos fly into their folders as labels come in. After sorting: **Sort with Claude** replays the animation (good for screen recording, `?d=20` makes it slower), **New sort** picks new folders, clicking a folder browses it, and a photo can be moved to another folder from the full-size view.
-
-## If they'd rather do it in this chat
-
-| Step | Command |
-|---|---|
-| Scan | `.venv/bin/python scripts/scan.py "<photos folder>" [--limit 200]` |
-| Duplicates | `.venv/bin/python scripts/dupes.py` (check `work/duplicates.jpg`) |
-| Sample sheets | `.venv/bin/python scripts/sheets.py --sample` (look at `work/sample/` to suggest folders) |
-| Labels (Claude) | `.venv/bin/python scripts/label_claude.py` |
-| Labels (Jev, paid) | `.venv/bin/python scripts/label_jev.py --estimate`, then without `--estimate` |
-| Build folders | `.venv/bin/python scripts/apply.py "<output folder>"` |
-
-The open dashboard refreshes itself when these run.
-
-**Choosing folders.** Folders live in `categories.json` (`key`, `kind` photo or video, `label`, `emoji`, `rule`). The `rule` is what the model reads. Offer: 1) the standard folders, 2) folders you suggest after looking at `work/sample/` (a creator gets "Content analytics" and "Talking heads", a parent gets "Kids" and "School"), or 3) their own list. Keep at least one photo and one video folder, and make the last folder of each kind a catch-all.
-
-**Labelling yourself instead of `label_claude.py`.** Run `sheets.py`; each sheet in `work/sheets/` shows 30 previews tagged with ids. `VIDEO` tags need a video folder. Write `work/labels/<name>.json` as `{"id": "key"}` for every id. Use subagents for big libraries.
-
-## If something breaks
-
-- Port 8765 busy: `PORT=8766 ./start.sh`.
-- "claude command not found" during sorting: Claude Code isn't on PATH for the server. Restart with `./start.sh` from a terminal where `claude` works, or pick Jev under Advanced.
-- A batch failed: press Start sorting again. Finished batches are kept.
-- HEIC photos fail to open: `.venv/bin/pip install -U pillow-heif`.
-- Jev 401: the key in `.env` is wrong. Jev 400 "Invalid image dimensions": leave `JEV_MODEL` unset.
+- **Stale browser UI:** hard-refresh with `Ctrl + Shift + R`.
+- **Port 8765 busy:** set `PORT=8766` (check `netstat -ano | findstr 8765` on Windows to ensure only one server is bound).
+- **Ollama `0xc0000409` crash on 4 GB GPUs:** `scripts/label_local.py` already sets `num_ctx: 1024` (override via `OLLAMA_NUM_CTX=512`), or switch model to `moondream` / **Offline CLIP**.
+- **Claude `Not logged in`:** click **Connect AI → Claude → Open Claude login** (or switch to **Antigravity** / **Open Source**).
