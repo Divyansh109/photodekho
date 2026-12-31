@@ -3,6 +3,8 @@ dashboard/data/
 dashboard/demo/
 dashboard/peek/
 work/
+models/*.onnx
+start.log
 .env
 .venv/
 __pycache__/

@@ -1,98 +1,165 @@
 # Claude Photo Organizer
 
-Point Claude at your camera roll. It looks at every photo and video, sorts them into folders, finds your duplicates, and you watch it happen on a live dashboard on your own laptop.
+Point an AI assistant at your camera roll. It looks at every photo and video, sorts them into folders, detects duplicates, **groups photos by face recognition locally**, and displays everything in a live local dashboard.
 
 ![The dashboard sorting a camera roll](docs/preview.gif)
 
 <sub>The demo above uses drawn placeholder images, not real photos.</sub>
 
-- **Sorts photos and videos** into folders like Selfies, Food, Travel, Screenshots, Talking heads and Screen recordings. Use the standard folders or make your own.
-- **Finds duplicates**: identical copies, burst shots and re-saved screenshots go to a `_Review` folder, with a list of which copy was kept.
-- **Never touches your originals.** It only reads them and makes sorted copies. On a Mac the copies take no extra space.
-- **Runs on your computer.** Your photos are not uploaded anywhere.
+## Features
 
-## Start here (no coding needed)
+- **AI sorting (Antigravity CLI or Claude Code):** sorts photos and videos into folders like Selfies, People & family, Food, Travel, Screenshots, Talking videos, and Screen recordings. Automatically uses your signed-in **Antigravity CLI (`agy`)** when available, or falls back to **Claude Code (`claude`)**.
+- **Local face recognition ("By person"):** detects and clusters faces 100% locally on CPU using OpenCV's **YuNet** detector + **SFace** recognizer. Copies photos into `By Person/Person 1/`, `Person 2/`, etc., shows face avatars and preview strips right on the dashboard, lets you **rename** person folders from the UI, and generates a `people_guide.jpg` contact sheet and `faces.csv`.
+- **Duplicate detection:** finds exact duplicates (`sha256`) and near-duplicates (bursts / re-saved screenshots via perceptual hash + pixel check) and copies extras to `_Review/duplicates`.
+- **Never touches your originals:** your source folder is strictly read-only. All sorted folders and `By Person/` folders are created as copies in a separate output folder.
+- **100% local dashboard:** runs on `http://127.0.0.1:8765` only. No photo data or models are ever committed to Git.
 
-You need a Mac and a Claude plan. Windows and Linux work too, with a few less conveniences.
+---
 
-**1. Install Claude Code** from [claude.com/claude-code](https://claude.com/claude-code). Then open the **Terminal** app (press `⌘ Space`, type *Terminal*, press Enter), type `claude` and press Enter.
+## Requirements
 
-**2. Paste this to Claude:**
+- **Python 3.9+** (tested on Windows with Python 3.15 and macOS)
+- **One AI CLI for photo labeling:**
+  - **Antigravity CLI (`agy`)** — used automatically when installed (uses your signed-in Antigravity account; no Claude login or API key needed), **or**
+  - **Claude Code (`claude`)** — set `LABEL_BACKEND=claude` to force Claude Code, **or**
+  - **Jev (optional, paid)** — add `JEV_KEY=your-key` to `.env` and select Jev under **Advanced**
+- **ffmpeg** *(optional, recommended)* — enables video thumbnail previews (without it, videos get grey placeholder previews)
 
+---
+
+## How to Run
+
+### Windows (PowerShell)
+
+```powershell
+# 1. Clone the repository
+git clone https://github.com/Divyansh109/Claude-Photo-Organizer-.git
+cd Claude-Photo-Organizer-
+
+# 2. Create a virtual environment and install dependencies
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+
+# 3. Start with the interactive folder prompt (recommended — supports 1 or multiple folders)
+.\.venv\Scripts\python.exe run.py
+
+# Or start the dashboard directly
+.\.venv\Scripts\python.exe scripts\server.py
 ```
-Set up and open https://github.com/operationsteamwscube-pixel/Claude-Photo-Organizer-
+
+Open **http://127.0.0.1:8765** in your browser. `run.py` prompts you for one or more photo folders (one per line), asks for the output folder, starts the server, and opens the dashboard pre-filled and ready to sort.
+
+> If you previously updated the files and see an older cached UI, press **`Ctrl + Shift + R`** to hard-refresh.
+
+### macOS / Linux
+
+```bash
+# 1. Clone the repository
+git clone https://github.com/Divyansh109/Claude-Photo-Organizer-.git
+cd Claude-Photo-Organizer-
+
+# 2. One-time setup (creates .venv/ and installs requirements.txt)
+./setup.sh
+
+# 3. Start the dashboard (opens http://127.0.0.1:8765)
+./start.sh
 ```
 
-Claude downloads it, sets it up and opens the dashboard in your browser.
+Want to preview with drawn placeholder images (no real photos)? Run:
 
-**3. In the dashboard:**
+```bash
+./start.sh --demo
+```
 
-1. **Choose folder**: pick the folder with your photos (a Google Photos or Apple Photos export, or any folder).
-2. Pick where the sorted copies should go. The default is right next to your photos.
-3. Press **Start sorting**.
+---
 
-It shows how long it usually takes, then sorts on its own while you watch every photo fly into its folder. About 4 minutes for 1,000 photos.
+## Using the Dashboard
 
-<details>
-<summary>Don't have your photos on your computer yet?</summary>
+1. **Choose your photos:** paste **one folder or multiple folders** (one path per line) into the box and click **Use folders**.
+2. **Choose output folder:** pick where the sorted copies should go (default is `<your folder> (sorted)` for one folder, or `Sorted Photos` next to the first folder for multiple folders).
+3. **Start sorting:** runs **Scan → Duplicates → Label → Folders** live while animating every photo into its folder.
+4. **Group by face (By person):**
+   - Click **Group by face** (or open the **By person** tab).
+   - On the first run, `scripts/faces.py` automatically downloads the two small OpenCV Zoo ONNX models (~39 MB total) into `models/` (gitignored).
+   - Browse the **By person** avatar strip on the main view or switch to the **By person** tab to see all detected people, click any card to view their photos full size, and click the **pencil** icon to rename `Person 1` → a real name (renames only the copied folder inside `By Person/` and updates `faces.json` / `faces.csv`).
+   - Group photos containing multiple people are copied into **each** recognized person's folder.
+   - Click **People guide** to open `By Person/people_guide.jpg` or **Open By Person** to open the folder directly.
 
-- **Google Photos:** go to [takeout.google.com](https://takeout.google.com), select only Google Photos, download, and unzip everything into one folder.
-- **iPhone or Apple Photos:** in Photos on your Mac, select all, then File > Export > Export Unmodified Originals, into a new folder.
-</details>
+### Getting your photos onto your computer
 
-## Using it again
+- **Google Photos:** go to [takeout.google.com](https://takeout.google.com), select only Google Photos, download, and unzip into one folder.
+- **iPhone / Apple Photos:** select all in Photos on Mac, then **File → Export → Export Unmodified Originals** into a new folder.
 
-The dashboard lives at **http://127.0.0.1:8765** while it's running. To open it again later, either:
+---
 
-- double-click **Open Claude Photo Organizer.command** in the `claude-photo-organizer` folder (it's in your home folder), or
-- tell Claude "open my Claude Photo Organizer".
+## Running Individual Scripts by Hand
 
-Press **New sort** to sort a different folder, or send the copies somewhere else.
+Replace `.venv/Scripts/python.exe` with `.venv/bin/python` on macOS/Linux.
 
-## The dashboard
-
-| | |
+| Step | Command |
 |---|---|
-| **Sort with Claude** | Before sorting: asks for anything missing, then starts. After sorting: replays the animation (good for screen recording). Add `?d=20` to the address for a slower take. |
-| **New sort** | Pick a new photos folder and a new place for the copies. |
-| **Advanced** (in the setup card) | See the folders that will be made, remove any, or press **+** to add your own. Choose Claude or Jev. Try 200 photos first. |
-| **Click a folder** | Browse everything in it. Click a photo to see it full size, flip with the arrow keys, and **Move to** another folder if it's wrong. |
-| **Edit folders** | Rename folders and describe what goes in each. |
-| **Open sorted folder** | Opens the result in Finder. |
-| ☀ / ☾ | Light or dark. |
+| Scan one or more folders | `.venv\Scripts\python.exe scripts\scan.py "D:\Trip 1" "D:\Trip 2" [--limit 200]` |
+| Find duplicates | `.venv\Scripts\python.exe scripts\dupes.py` |
+| Generate contact sheets | `.venv\Scripts\python.exe scripts\sheets.py` |
+| Label with Antigravity / Claude | `.venv\Scripts\python.exe scripts\label_claude.py` |
+| Label with Jev (paid, estimate first) | `.venv\Scripts\python.exe scripts\label_jev.py --estimate` |
+| Copy into sorted folders | `.venv\Scripts\python.exe scripts\apply.py "D:\My Photos (sorted)"` |
+| Group by face recognition | `.venv\Scripts\python.exe scripts\faces.py [--threshold 0.38] [--min-photos 2]` |
 
-Want a look without your own photos? Run `./start.sh --demo`.
+### Face recognition tuning flags
 
-## How it works
+```powershell
+.venv\Scripts\python.exe scripts\faces.py --threshold 0.38 --min-photos 2 --score 0.78
+```
 
-1. **Scan**: makes a small preview of every file and a fingerprint to spot copies. Your originals are only read.
-2. **Duplicates**: compares fingerprints, plus a pixel check for screenshots so similar app screens aren't mistaken for copies.
-3. **Labels**: runs Claude Code in the background (`claude -p`), four at a time, each looking at about 90 previews and picking a folder for each. This uses your Claude plan and needs no API key.
-4. **Folders**: copies each file into its folder, and duplicates into `_Review/duplicates`. Writes `sorted.csv` and `duplicates.csv`.
+- `--threshold` (default `0.38`): cosine similarity threshold (`0.32–0.50`). Lower values merge more angled shots; higher values are stricter.
+- `--min-photos` (default `2`): minimum photos required to create a dedicated `Person N` folder (smaller clusters go to `_Other faces`).
+- `--score` (default `0.78`): YuNet face detection confidence threshold.
+- `--dry-run`: detects, clusters, and generates `work/faces/people_guide.jpg` without copying photos.
 
-### Claude or Jev?
+---
 
-| | Claude (default) | Jev (Advanced, optional) |
+## Configuration (Environment Variables)
+
+| Variable | Default | Description |
 |---|---|---|
-| What | Claude Code reads contact sheets of 30 previews | [TypeSafe's](https://typesafe.ai) Jev 1.14 image model, one question per file |
-| Cost | Included in your Claude plan | Billed per file, about 980 tokens each. Shows an estimate and asks first |
-| Speed | About a minute per 1,000 files | About 75 seconds per 1,000 files |
-| Setup | Nothing | Put `JEV_KEY=your-key` in a `.env` file in this folder |
+| `PORT` | `8765` | Local dashboard port |
+| `LABEL_BACKEND` | auto (`agy` then `claude`) | Force `agy` or `claude` |
+| `AGY_MODEL` | `gemini-4-hydrogen-low` | Antigravity CLI model used for contact-sheet labeling |
+| `CLAUDE_MODEL` | `sonnet` | Claude Code model when `LABEL_BACKEND=claude` |
+| `CLAUDE_WORKERS` | `4` | Parallel labeling batches |
+| `JEV_KEY` | unset | Optional TypeSafe Jev API key (can also live in `.env`) |
+
+> **Antigravity CLI note:** if `~/.gemini/antigravity-cli/settings.json` sets `"modelProvider": "gemini"` without `GEMINI_API_KEY` in the environment, `scripts/label_claude.py` automatically passes a local override (`work/agy_settings_override.json`) with `{"modelProvider": ""}` so it uses your signed-in Antigravity backend without modifying your global settings.
+
+---
+
+## Project Structure
+
+```text
+dashboard/
+  index.html, app.js, app.css, components.css, tokens.css   Local web UI (Folders + By person views)
+scripts/
+  server.py          Local HTTP server & API (127.0.0.1 only)
+  scan.py            Inventory, sha256, perceptual hash & thumbnails (read-only)
+  dupes.py           Exact & near-duplicate detection
+  sheets.py          Contact-sheet generator (30 thumbnails/sheet)
+  label_claude.py    Headless batch labeler (Antigravity `agy` or Claude `claude`)
+  label_jev.py       Optional Jev API labeler
+  apply.py           Copies files into sorted folders + sorted.csv / duplicates.csv
+  faces.py           Local YuNet + SFace face clustering + By Person folders
+  demo.py            Generates synthetic demo library
+run.py               Interactive launcher (prompts for 1+ folders, opens dashboard)
+categories.json      Folder definitions and labeling rules
+requirements.txt     Python dependencies
+```
 
 ## Privacy
 
-- The dashboard only listens on `127.0.0.1`, so nothing else on your network can reach it.
-- Previews, labels and the file list stay in `dashboard/data/` and `work/`, which are never committed.
-- With Claude, the small previews are read by Claude Code the same way as anything else you share with it. With Jev, a 280px preview of each file goes to TypeSafe's API. Originals never leave your computer.
-
-## Running it by hand
-
-```bash
-./setup.sh          # once: Python packages into .venv/
-./start.sh          # opens http://127.0.0.1:8765
-```
-
-Every step is also a script in `scripts/` (`scan.py`, `dupes.py`, `label_claude.py`, `label_jev.py`, `apply.py`). Agents read `CLAUDE.md` (or `AGENTS.md`) for the full playbook. Needs Python 3.9+, and ffmpeg for video previews (`brew install ffmpeg`).
+- The dashboard binds strictly to `127.0.0.1`.
+- Your personal library data (`dashboard/data/`, `dashboard/peek/`, `work/`), downloaded face models (`models/*.onnx`), `.venv/`, logs (`start.log`), and `.env` are all listed in `.gitignore`.
+- Face detection and recognition run 100% locally on your CPU.
+- With Antigravity CLI or Claude Code, only small contact-sheet previews are read by the CLI; original files never leave your computer.
 
 ## License
 

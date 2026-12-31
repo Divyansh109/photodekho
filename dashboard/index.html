@@ -7,7 +7,7 @@
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='7' fill='%23c2412f'/%3E%3Crect x='6' y='6' width='12' height='12' rx='2' fill='none' stroke='white' stroke-width='2'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="tokens.css">
 <link rel="stylesheet" href="components.css">
-<link rel="stylesheet" href="app.css">
+<link rel="stylesheet" href="app.css?v=3">
 </head>
 <body>
 <header class="topbar">
@@ -25,6 +25,11 @@
     <span class="mx-count" id="total" hidden>0</span>
     <span class="mx-sub" id="source"></span>
     <span class="spacer"></span>
+    <div class="mx-seg view-seg" id="viewSeg" hidden>
+      <button id="tabFolders" aria-pressed="true">Folders</button>
+      <button id="tabPeople" aria-pressed="false">By person <span id="peopleBadge" class="seg-badge" hidden>0</span></button>
+    </div>
+    <button class="mx-btn small" id="btnFaces" hidden><i data-icon="user"></i><span>Group by face</span></button>
     <button class="mx-btn small" id="btnFolders"><i data-icon="pencil"></i>Edit folders</button>
     <button class="mx-btn small" id="btnOpen" hidden><i data-icon="folder"></i>Open sorted folder</button>
   </div>
@@ -39,6 +44,8 @@
     <div class="progress"><i id="bar"></i></div>
   </section>
 
+  <div class="people-strip-bar" id="peopleStrip" hidden></div>
+
   <section class="board">
     <div class="col"><div class="col-h"><span>Photos</span><em id="pcount">0</em></div><div class="cards" id="photos"></div></div>
     <div class="stage" id="stage">
@@ -46,12 +53,14 @@
         <div class="check"><i data-icon="check"></i></div>
         <div class="big"><span id="bigN">0</span> sorted</div>
         <div class="mx-sub">into <b id="bigF">0 folders</b> with one prompt</div>
-        <div class="chips"><span class="chip" id="chipD"></span><span class="chip" id="chipS"></span></div>
+        <div class="chips"><span class="chip" id="chipD"></span><span class="chip" id="chipS"></span><button class="chip chip-btn" id="chipP" hidden></button></div>
       </div>
       <div class="panel" id="panel"></div>
     </div>
     <div class="col right"><div class="col-h"><span>Videos</span><em id="vcount">0</em></div><div class="cards" id="videos"></div></div>
   </section>
+
+  <section class="people-view" id="peopleView" hidden></section>
 </main>
 
 <div id="sphere"></div>
@@ -59,6 +68,6 @@
 <canvas id="confetti"></canvas>
 <div id="overlay"></div>
 <div class="toast" id="toast" role="status"></div>
-<script src="app.js"></script>
+<script src="app.js?v=3"></script>
 </body>
 </html>

@@ -40,6 +40,7 @@ const ICONS = {
   moon: '<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>',
   clock: '<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>',
   arrow: '<path d="M5 12h14"/><path d="m12 5 7 7-7 7"/>',
+  user: '<path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/>',
 };
 const svg = n => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${ICONS[n]}</svg>`;
 const icon = n => { const s = el("span", { "data-icon": n }); s.innerHTML = svg(n); return s; };
@@ -61,8 +62,10 @@ $("theme").onclick = () => setTheme(document.documentElement.dataset.theme === "
 /* ---------- state ---------- */
 let S = {};                                 // server state
 let mode = "loading";                       // setup | running | done
-let cats = [], catBy = {}, items = [], byId = {}, dupeIds = new Set(), labels = {};
-const pick = { source: null, dest: null, peek: null, advanced: false, labeler: "claude", sample: false, typing: null };
+let viewMode = "folders";                   // folders | people
+let cats = [], catBy = {}, items = [], byId = {}, dupeIds = new Set(), labels = {}, facesData = null;
+const labelerName = () => S.agy_cli ? "Antigravity" : "Claude";
+const pick = { source: null, sources: [], dest: null, peek: null, advanced: false, labeler: "claude", sample: false, typing: null };
 let tiles = [], run = "idle", order = [], released = 0, landed = 0, t0 = 0;
 const queue = [], flown = new Set();
 const stats = { photos: 0, videos: 0, dupes: 0, saved: 0 };
@@ -83,13 +86,14 @@ function setCats(c) {
   $("k-ftotal").textContent = cats.length;
 }
 async function loadLibrary(withLabels) {
-  const [inv, lab, dupes, src] = await Promise.all(["inventory.json", "labels.json", "dupes.json", "source.json"].map(getJSON));
+  const [inv, lab, dupes, src, faces] = await Promise.all(["inventory.json", "labels.json", "dupes.json", "source.json", "faces.json"].map(getJSON));
   dupeIds = new Set((dupes || []).flatMap(g => g.dupes));
   labels = withLabels && lab ? lab : {};
+  facesData = faces || null;
   items = (inv || []).map(r => ({ ...r, cat: labels[r.id], dupe: dupeIds.has(r.id),
     mini: `${BASE}mini/${r.id}.jpg`, src: `${BASE}thumbs/${r.id}.jpg` }));
   byId = Object.fromEntries(items.map(it => [it.id, it]));
-  return { inv, lab, src };
+  return { inv, lab, src, faces };
 }
 function miniImg(it) {  // small copy for the animation; falls back to the bigger preview for older scans
   const img = el("img", { src: it.mini, alt: "" });
@@ -109,8 +113,48 @@ function setHeader() {
   $("total").textContent = fmt(items.length);
   $("btnOpen").hidden = !(mode === "done" && S.sorted);
   $("btnNew").hidden = mode !== "done";
+  $("btnFaces").hidden = !(mode === "done" && items.length && !DEMO);
+  $("viewSeg").hidden = !(mode === "done" && !DEMO);
+  const pCount = facesData && facesData.people ? facesData.people.length : (S.faces_count || 0);
+  $("peopleBadge").textContent = fmt(pCount);
+  $("peopleBadge").hidden = !pCount;
+  $("go").querySelector("span").textContent = mode === "done" ? `Replay sort` : `Sort with ${labelerName()}`;
   $("k-checked-s").textContent = items.length && mode !== "setup" ? size(items.reduce((s, r) => s + r.bytes, 0)) + " in total" : "photos & videos";
   document.body.dataset.mode = mode;
+  applyView();
+}
+function applyView() {
+  const showPeople = mode === "done" && viewMode === "people";
+  document.querySelector(".board").hidden = showPeople;
+  $("peopleView").hidden = !showPeople;
+  $("sphere").style.display = showPeople ? "none" : "";
+  $("tabFolders").setAttribute("aria-pressed", !showPeople);
+  $("tabPeople").setAttribute("aria-pressed", showPeople);
+  renderPeopleStrip(!showPeople && mode === "done" && !DEMO);
+  if (showPeople) renderPeopleBoard();
+}
+function renderPeopleStrip(visible) {
+  const bar = $("peopleStrip");
+  if (!bar) return;
+  if (!visible || !facesData || !facesData.people || !facesData.people.length) {
+    bar.hidden = true;
+    bar.replaceChildren();
+    return;
+  }
+  bar.hidden = false;
+  const top = facesData.people.slice(0, 10);
+  const stamp = Date.now();
+  bar.replaceChildren(
+    el("span", { class: "ps-label" }, `By person · ${fmt(facesData.people.length)}`),
+    el("div", { class: "ps-list" }, top.map(p => el("button", {
+      class: "ps-chip",
+      onclick: () => openPerson(p, false),
+      title: `Open ${p.label} (${fmt(p.photo_count)} photos)`,
+    },
+      p.samples && p.samples[0] ? el("img", { src: `${BASE}${p.samples[0]}?${stamp}`, alt: p.label }) : null,
+      el("span", {}, p.label),
+      el("em", {}, fmt(p.photo_count))))),
+    el("button", { class: "mx-btn small ps-all", onclick: () => { viewMode = "people"; applyView(); } }, `View all ${fmt(facesData.people.length)}`));
 }
 
 /* ---------- folder cards ---------- */
@@ -220,6 +264,15 @@ function showDone(celebrateNow) {
   $("bigF").textContent = `${cats.length} folders`;
   $("chipD").textContent = `🗂️ ${fmt(stats.dupes)} duplicates`;
   $("chipS").textContent = `💾 ${size(stats.saved)} freed`;
+  const pCount = facesData && facesData.people ? facesData.people.length : (S.faces_count || 0);
+  if (pCount) {
+    $("chipP").hidden = false;
+    $("chipP").textContent = `👤 ${fmt(pCount)} people`;
+    $("chipP").onclick = () => { viewMode = "people"; applyView(); };
+  } else {
+    $("chipP").hidden = true;
+  }
+  renderPeopleStrip(mode === "done" && viewMode !== "people" && !DEMO);
   if (celebrateNow) { countUp($("bigN"), items.length, 900); confetti(); } else $("bigN").textContent = fmt(items.length);
   setPill("live", "Sorted");
 }
@@ -230,7 +283,7 @@ function replay() {
   document.body.classList.remove("is-done");
   buildCards(); sphereFromItems();
   run = "replay"; t0 = performance.now(); released = 0;
-  setPill("busy", "Claude is looking at every photo & video");
+  setPill("busy", `${labelerName()} is looking at every photo & video`);
 }
 
 /* ---------- KPIs and the frame loop ---------- */
@@ -297,7 +350,13 @@ function phaseEstimates(files, bytes, scan = true) {
     apply: 2 + files * 0.018,
   };
 }
-const NAMES = { scan: "Looking at every file", dupes: "Finding duplicates", label: "Claude is sorting your photos", apply: "Building your folders" };
+const NAMES = {
+  scan: "Looking at every file",
+  dupes: "Finding duplicates",
+  get label() { return `${labelerName()} is sorting your photos`; },
+  apply: "Building your folders",
+  faces: "Grouping photos by face",
+};
 function overallProgress() {
   const j = S.job || {}; if (!j.phases || !j.phases.length) return 0;
   const est = runEstimates(), total = j.phases.reduce((s, p) => s + est[p], 0) || 1;
@@ -345,22 +404,46 @@ function setupCard() {
   };
   const typeLink = key => el("button", { class: "linkish", onclick: () => { pick.typing = key; renderPanel(); } }, "or type a path");
 
-  // 1. photos
+  // 1. photos (supports 1 or multiple folders)
   if (!pick.source) {
     box.append(el("div", { class: "q" }, el("span", { class: "n" }, "1"), el("div", {},
       el("h2", {}, "Choose your photos"),
-      el("p", {}, "A Google Photos or Apple Photos export, or any folder with photos and videos. Nothing in it gets moved or deleted."))));
-    if (mac && pick.typing !== "source") box.append(el("div", { class: "acts" },
-      el("button", { class: "mx-btn solid big-btn", onclick: () => pickFolder("source") }, icon("folder"), "Choose folder"), typeLink("source")));
-    else box.append(pathBox("source", "/Users/you/Pictures/Camera roll"));
-    if (S.source && S.source !== pick.source) box.append(el("button", { class: "linkish recent", onclick: () => choose("source", S.source) }, `Last time: ${tilde(S.source)}`));
+      el("p", {}, "Enter one folder or multiple folders (one path per line). Nothing in them gets moved or deleted."))));
+    const area = el("textarea", {
+      class: "field-multi",
+      placeholder: "D:\\Photos\\Trip 1\nD:\\Photos\\Trip 2",
+      value: (pick.sources || []).join("\n"),
+    });
+    const useMulti = () => {
+      const list = area.value.split(/[\r\n;]+/).map(s => s.trim().replace(/^["']|["']$/g, "")).filter(Boolean);
+      if (!list.length) return toast("Enter at least one folder path.");
+      choose("source", list);
+    };
+    area.onkeydown = e => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) useMulti(); };
+    setTimeout(() => area.focus(), 30);
+    if (mac && pick.typing !== "source") {
+      box.append(el("div", { class: "acts" },
+        el("button", { class: "mx-btn solid big-btn", onclick: () => pickFolder("source") }, icon("folder"), "Choose folder"),
+        el("button", { class: "linkish", onclick: () => { pick.typing = "source"; renderPanel(); } }, "or enter multiple paths")));
+    } else {
+      box.append(el("div", { class: "multi-typed" }, area,
+        el("div", { class: "multi-acts" },
+          el("small", {}, "One folder path per line"),
+          el("button", { class: "mx-btn small solid", onclick: useMulti }, "Use folders"))));
+    }
+    if (S.source && S.source !== pick.source) {
+      const last = S.sources && S.sources.length ? S.sources : [S.source];
+      box.append(el("button", { class: "linkish recent", onclick: () => choose("source", last) }, `Last time: ${tilde(S.source)}`));
+    }
     return box;
   }
   const pk = pick.peek;
+  const shownSources = pick.sources && pick.sources.length ? pick.sources : [pick.source];
   box.append(el("div", { class: "q done" }, el("span", { class: "n" }, icon("check")), el("div", {},
-    el("h3", {}, "Photos"), el("div", { class: "picked", title: pick.source }, icon("folder"), el("span", {}, tilde(pick.source))),
+    el("h3", {}, shownSources.length > 1 ? `Photos (${shownSources.length} folders)` : "Photos"),
+    el("div", { class: "src-list" }, shownSources.map(p => el("div", { class: "picked", title: p }, icon("folder"), el("span", {}, tilde(p))))),
     pk ? el("p", { class: "meta" }, `${fmt(pk.photos)} photos · ${fmt(pk.videos)} videos · ${size(pk.bytes)}`) : el("p", { class: "meta" }, "Counting…")),
-    el("button", { class: "linkish", onclick: () => { pick.source = pick.peek = pick.dest = null; pick.typing = null; resetStageForSetup(); renderPanel(); } }, "Change")));
+    el("button", { class: "linkish", onclick: () => { pick.source = pick.peek = pick.dest = null; pick.sources = []; pick.typing = null; resetStageForSetup(); renderPanel(); } }, "Change")));
 
   // 2. where to save
   if (!pick.dest) {
@@ -424,7 +507,7 @@ function advancedBox(files) {
     el("h4", {}, "Video folders"), el("div", { class: "fchips" }, chips("video"), adder("video")),
     el("p", { class: "meta" }, "The last folder of each kind catches everything that fits nowhere else."),
     el("h4", {}, "Who looks at the photos"),
-    lab("claude", "Claude", "Uses your Claude plan. No key needed."),
+    lab("claude", labelerName(), S.agy_cli ? "Uses your signed-in Antigravity account. No Claude login or API key needed." : "Uses your Claude plan. No key needed."),
     lab("jev", "Jev by TypeSafe ", S.jev_key ? `Fast image model, billed per file: about ${fmt(files * TOKENS_PER_FILE)} tokens.` : "Needs JEV_KEY=your-key in a .env file in this folder.",
       el("span", { class: "paid" }, "PAID")),
     el("label", { class: "check-row" }, el("input", { type: "checkbox", checked: pick.sample, onchange: e => { pick.sample = e.target.checked; renderPanel(); } }), "Try 200 random files first"));
@@ -443,15 +526,24 @@ async function pickFolder(key) {
     if (r.path) await choose(key, r.path);
   } catch (e) {}
 }
-async function choose(key, path) {
-  if (!path) return toast("Pick a folder first.");
-  pick[key] = path; pick.typing = null;
+async function choose(key, pathOrList) {
   if (key === "source") {
-    pick.peek = null; pick.dest = null; renderPanel(); setHeader();
-    try { pick.peek = await api("/api/peek", { source: path }); pick.source = pick.peek.source; }
-    catch (e) { pick.source = null; renderPanel(); return; }
-    if (!pick.peek.photos && !pick.peek.videos) { toast("No photos or videos in that folder."); pick.source = null; }
+    const list = (Array.isArray(pathOrList) ? pathOrList : String(pathOrList || "").split(/[\r\n;]+/))
+      .map(s => s.trim().replace(/^["']|["']$/g, "")).filter(Boolean);
+    if (!list.length) return toast("Pick at least one folder first.");
+    pick.sources = list;
+    pick.source = list[0];
+    pick.peek = null; pick.dest = null; pick.typing = null; renderPanel(); setHeader();
+    try {
+      pick.peek = await api("/api/peek", { sources: list });
+      pick.sources = pick.peek.sources || list;
+      pick.source = pick.peek.source;
+    } catch (e) { pick.source = null; renderPanel(); return; }
+    if (!pick.peek.photos && !pick.peek.videos) { toast("No photos or videos in those folders."); pick.source = null; }
     else buildSphere(pick.peek.previews.map(u => () => el("img", { src: u, alt: "" })));
+  } else {
+    if (!pathOrList) return toast("Pick a folder first.");
+    pick[key] = pathOrList; pick.typing = null;
   }
   renderPanel(); setHeader();
 }
@@ -480,9 +572,9 @@ async function startSorting() {
     if (!S.jev_key) return toast("Add JEV_KEY=your-key to a .env file in this folder to use Jev.");
     if (!await confirmPaid(Math.min(files, pick.sample ? 200 : files))) return;
   }
-  if (pick.labeler === "claude" && S.claude_cli === false) return toast("Claude Code isn't installed on this computer. Install it, or pick Jev under Advanced.");
+  if (pick.labeler === "claude" && S.claude_cli === false) return toast("Neither Antigravity CLI (`agy`) nor Claude Code (`claude`) is installed.");
   try {
-    S = await api("/api/sort", { source: pick.source, dest: pick.dest, labeler: pick.labeler, limit: pick.sample ? 200 : 0 });
+    S = await api("/api/sort", { source: pick.source, sources: pick.sources, dest: pick.dest, labeler: pick.labeler, limit: pick.sample ? 200 : 0 });
   } catch (e) { return; }
   runInfo = { files: pick.sample ? Math.min(200, files) : files, bytes: pick.peek ? pick.peek.bytes * (pick.sample ? Math.min(1, 200 / Math.max(1, files)) : 1) : 0 };
   beginRunning();
@@ -627,6 +719,11 @@ function openFolders() {
 }
 
 function openFolder(c) {
+  if (c.key === "face-recognition" && facesData && facesData.people && facesData.people.length) {
+    viewMode = "people";
+    applyView();
+    return;
+  }
   const all = items.filter(i => c.key === "_dupes" ? i.dupe : !i.dupe && i.cat === c.key);
   const grid = el("div", { class: "browse" });
   let shown = 0;
@@ -643,9 +740,142 @@ function openFolder(c) {
     el("div", { class: "fb-dialog wide", role: "dialog", "aria-label": c.label },
       el("div", { class: "fb-head" }, el("h2", {}, c.emoji || "📁", ` ${c.label}`, el("span", { class: "mx-count" }, fmt(all.length))),
         el("div", { class: "acts" },
-          S.sorted && !DEMO ? el("button", { class: "mx-btn small", onclick: () => api("/api/open", { folder: c.key === "_dupes" ? "_Review/duplicates" : c.label.replace(/&/g, "and").replace(/\//g, "-") }) }, icon("folder"), "Open in Finder") : null,
+          S.sorted && !DEMO ? el("button", { class: "mx-btn small", onclick: () => api("/api/open", { folder: c.key === "_dupes" ? "_Review/duplicates" : c.label.replace(/&/g, "and").replace(/\//g, "-") }) }, icon("folder"), S.platform === "darwin" ? "Open in Finder" : "Open folder") : null,
           el("button", { class: "mx-icon", onclick: closeAll, "aria-label": "Close" }, icon("x")))),
       all.length ? grid : el("p", { class: "mx-empty", style: "padding:22px" }, "Nothing in this folder yet."))));
+}
+
+/* ---------- face recognition ("By person") view ---------- */
+let faceMonitor = null;
+async function runFaceGrouping() {
+  if (S.job && S.job.running) return toast("Wait for the current task to finish.");
+  viewMode = "people";
+  applyView();
+  try {
+    S = await api("/api/run", { step: "faces" });
+  } catch (e) { return; }
+  clearInterval(faceMonitor);
+  faceMonitor = setInterval(pollFaces, 900);
+  pollFaces();
+}
+async function pollFaces() {
+  let s;
+  try { s = await fetch("/api/state", { cache: "no-store" }).then(r => r.json()); } catch (e) { return; }
+  S = s;
+  const j = S.job || {};
+  if (j.running && j.step === "faces") {
+    setPill("busy", `Grouping faces ${j.total ? `${j.done}/${j.total}` : ""}`);
+    renderPeopleBoard();
+    return;
+  }
+  clearInterval(faceMonitor);
+  if (j.code !== 0 && j.step === "faces") {
+    setPill(null, "Stopped");
+    toast("Face grouping stopped. Check the details in By person.");
+    renderPeopleBoard();
+    return;
+  }
+  facesData = await getJSON("faces.json");
+  setHeader();
+  showDone(false);
+  renderPeopleBoard();
+  toast(`Grouped into ${facesData ? facesData.people.length : 0} people folders.`);
+}
+function renderPeopleBoard() {
+  const root = $("peopleView");
+  const j = S.job || {};
+  if (j.running && j.step === "faces") {
+    const pct = j.total ? Math.round((j.done / j.total) * 100) : 0;
+    root.replaceChildren(el("div", { class: "people-empty" },
+      el("b", {}, "Scanning photos for faces locally…"),
+      el("p", {}, `${fmt(j.done || 0)} of ${fmt(j.total || items.filter(i => i.kind === "photo").length)} photos checked using YuNet + SFace. Originals are never modified.`),
+      el("div", { class: "pbar people-progress" }, el("i", { style: `width:${pct}%` }))));
+    return;
+  }
+  if (!facesData || (!facesData.people?.length && !facesData.other_photo_ids?.length && !facesData.no_face_ids?.length)) {
+    const failed = !j.running && j.step === "faces" && j.code && j.code !== 0;
+    root.replaceChildren(el("div", { class: "people-empty" },
+      el("b", {}, failed ? "Face grouping failed" : "No face groups yet"),
+      el("p", {}, failed ? (j.log || []).slice(-6).join("\n") : "Run local face recognition (YuNet + SFace) to copy your photos into By Person folders. Your original folder stays untouched."),
+      el("button", { class: "mx-btn solid", onclick: runFaceGrouping }, icon("user"), failed ? "Try again" : "Group by face")));
+    paintIcons(root);
+    return;
+  }
+  const stamp = Date.now();
+  const head = el("div", { class: "people-head" },
+    el("b", {}, `${fmt(facesData.people.length)} people detected`),
+    el("span", { class: "mx-sub" }, `${fmt(facesData.total_faces)} faces across ${fmt(facesData.total_photos)} photos · local YuNet + SFace · originals untouched`),
+    el("span", { class: "spacer" }),
+    el("button", { class: "mx-btn small", onclick: () => api("/api/open", { folder: "By Person/people_guide.jpg" }).catch(() => toast("Could not open people guide.")) }, icon("images"), "People guide"),
+    el("button", { class: "mx-btn small", onclick: () => api("/api/open", { folder: "By Person" }).catch(() => {}) }, icon("folder"), "Open By Person"),
+    el("button", { class: "mx-btn small", onclick: runFaceGrouping }, icon("user"), "Re-run"));
+
+  const personCard = (p, isSystem = false) => {
+    const pids = p.photo_ids || [];
+    const sample = p.samples && p.samples[0] ? `${BASE}${p.samples[0]}?${stamp}` : null;
+    const strip = pids.slice(0, 4).map(id => byId[id]).filter(Boolean);
+    const renameBtn = isSystem ? null : el("button", {
+      class: "person-rename",
+      title: `Rename ${p.label}`,
+      "aria-label": `Rename ${p.label}`,
+      onclick: e => { e.stopPropagation(); renamePerson(p); },
+    }, icon("pencil"));
+    return el("div", {
+      class: "person-card" + (isSystem ? " system" : ""),
+      role: "button",
+      tabindex: "0",
+      onclick: () => openPerson(p, isSystem),
+      onkeydown: e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openPerson(p, isSystem); } },
+    },
+      el("div", { class: "person-top" },
+        sample ? el("img", { class: "person-avatar", src: sample, alt: p.label, loading: "lazy" })
+               : el("div", { class: "person-avatar placeholder" }, p.label === "_No face detected" ? "🖼️" : "👥"),
+        el("div", { class: "person-meta" },
+          el("div", { class: "person-name" }, el("span", {}, p.label)),
+          el("div", { class: "person-sub" }, `${fmt(pids.length)} ${pids.length === 1 ? "photo" : "photos"}${p.face_count ? ` · ${fmt(p.face_count)} faces` : ""}`)),
+        renameBtn),
+      strip.length ? el("div", { class: "person-strip" }, strip.map(it => el("img", { src: it.src, alt: "", loading: "lazy" }))) : null);
+  };
+
+  const cards = facesData.people.map(p => personCard(p, false));
+  if (facesData.other_photo_ids?.length) {
+    cards.push(personCard({ label: "_Other faces", photo_ids: facesData.other_photo_ids, samples: [] }, true));
+  }
+  if (facesData.no_face_ids?.length) {
+    cards.push(personCard({ label: "_No face detected", photo_ids: facesData.no_face_ids, samples: [] }, true));
+  }
+  root.replaceChildren(head, el("div", { class: "people-grid" }, cards));
+  paintIcons(root);
+}
+function openPerson(p, isSystem) {
+  const all = (p.photo_ids || []).map(id => byId[id]).filter(Boolean);
+  const grid = el("div", { class: "browse" });
+  all.forEach((it, k) => grid.append(el("button", { onclick: () => lightbox(all, k), "aria-label": it.name },
+    el("img", { src: it.src, alt: "", loading: "lazy" }))));
+  overlay(el("div", { class: "fb-scrim", onclick: e => e.target === e.currentTarget && closeAll() },
+    el("div", { class: "fb-dialog wide", role: "dialog", "aria-label": p.label },
+      el("div", { class: "fb-head" },
+        el("h2", {}, isSystem ? "📁" : "👤", ` ${p.label}`, el("span", { class: "mx-count" }, fmt(all.length))),
+        el("div", { class: "acts" },
+          !isSystem ? el("button", { class: "mx-btn small", onclick: () => renamePerson(p, true) }, icon("pencil"), "Rename") : null,
+          S.sorted ? el("button", { class: "mx-btn small", onclick: () => api("/api/open", { folder: `By Person/${p.label}` }) }, icon("folder"), S.platform === "darwin" ? "Open in Finder" : "Open folder") : null,
+          el("button", { class: "mx-icon", onclick: closeAll, "aria-label": "Close" }, icon("x")))),
+      all.length ? grid : el("p", { class: "mx-empty", style: "padding:22px" }, "No photos in this group."))));
+}
+async function renamePerson(p, reopen = false) {
+  const next = prompt(`Rename folder "${p.label}" inside By Person/:`, p.label);
+  if (next == null) return;
+  const trimmed = next.trim();
+  if (!trimmed || trimmed === p.label) return;
+  try {
+    S = await api("/api/rename-person", { old_label: p.label, new_label: trimmed });
+  } catch (e) { return; }
+  facesData = await getJSON("faces.json");
+  const updated = facesData?.people?.find(x => x.label === trimmed) || { ...p, label: trimmed };
+  setHeader();
+  renderPeopleBoard();
+  if (reopen) openPerson(updated, false);
+  toast(`Renamed to "${trimmed}".`);
 }
 
 let lbKeys = () => {};
@@ -687,7 +917,7 @@ function shuffle(a) { for (let i = a.length - 1; i > 0; i--) { const j = Math.fl
 /* ---------- start ---------- */
 function newSort() {
   mode = "setup";
-  pick.source = pick.dest = pick.peek = null; pick.typing = null;
+  pick.source = pick.peek = pick.dest = null; pick.sources = []; pick.typing = null;
   resetStageForSetup(); setHeader(); renderPanel();
   setPill(null, "Choose your photos");
 }
@@ -706,6 +936,13 @@ async function init() {
     pick.source = S.source;
     runInfo = { files: S.files, bytes: S.bytes };
     beginRunning();
+  } else if (!DEMO && S.job && S.job.running && S.job.step === "faces") {
+    await loadLibrary(true);
+    mode = "done"; viewMode = "people"; pick.source = S.source;
+    fillStatic(); showDone(false); setHeader();
+    clearInterval(faceMonitor);
+    faceMonitor = setInterval(pollFaces, 900);
+    pollFaces();
   } else if (DEMO || (S.steps && S.steps.apply)) {
     if (!DEMO) await loadLibrary(true);
     mode = "done"; sphereFromItems(); fillStatic(); showDone(false);
@@ -715,15 +952,19 @@ async function init() {
   }
   setHeader(); renderPanel();
   requestAnimationFrame(tick);
-  if (!DEMO && params.get("source") && mode !== "running") {  // ?source=...&dest=... fills both folders in, ready to press Start
+  const qSources = params.get("sources") || params.get("source");
+  if (!DEMO && qSources && mode !== "running") {  // ?sources=...&dest=... fills one or more folders in, ready to press Start
     if (mode === "done") newSort();
-    await choose("source", params.get("source"));
-    if (pick.source) await choose("dest", params.get("dest") || pick.source + " (sorted)");
+    await choose("source", qSources);
+    if (pick.source) await choose("dest", params.get("dest") || (pick.peek && pick.peek.suggested_dest) || pick.source + " (sorted)");
   }
   if (params.has("auto") && mode === "done") setTimeout(replay, 1200);
 }
 $("go").onclick = sortWithClaude;
 $("btnNew").onclick = newSort;
+$("btnFaces").onclick = runFaceGrouping;
+$("tabFolders").onclick = () => { viewMode = "folders"; applyView(); };
+$("tabPeople").onclick = () => { viewMode = "people"; applyView(); };
 $("btnFolders").onclick = openFolders;
 $("btnOpen").onclick = () => api("/api/open", {}).catch(() => {});
 addEventListener("keydown", e => {

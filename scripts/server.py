@@ -29,13 +29,43 @@ def has_jev_key():
     return os.path.exists(env) and bool(re.search(r"^(JEV_KEY|TYPESAFE_API_KEY)=\S", open(env).read(), re.M))
 
 
+def find_agy():
+    p = shutil.which("agy")
+    if p:
+        return p
+    if sys.platform.startswith("win"):
+        candidate = os.path.expandvars(r"%LOCALAPPDATA%\agy\bin\agy.exe")
+        if os.path.isfile(candidate):
+            return candidate
+    return None
+
+
+def parse_sources(args):
+    """Accept a single folder string, newline/semicolon-separated string, or a list of folder paths."""
+    raw = args.get("sources") if args.get("sources") is not None else args.get("source", "")
+    parts = raw if isinstance(raw, list) else re.split(r"[\r\n;]+", str(raw or ""))
+    out = []
+    for p in parts:
+        s = os.path.expanduser(str(p).strip().strip('"').strip("'"))
+        if not s:
+            continue
+        s = os.path.abspath(s)
+        if s not in out:
+            out.append(s)
+    return out
+
+
 def state():
     inv = load(os.path.join(DATA, "inventory.json"), [])
     src = load(os.path.join(DATA, "source.json"), {})
+    sources = src.get("sources") or ([src["source"]] if src.get("source") else [])
     claude_files = glob.glob(os.path.join(LABELS, "*.json"))
+    faces = load(os.path.join(DATA, "faces.json"), None)
+    agy_ok = bool(find_agy())
+    claude_ok = bool(shutil.which("claude"))
     return {
         "categories": load(CATEGORIES, []),
-        "source": src.get("source"), "limit": src.get("limit"), "sorted": src.get("sorted"),
+        "source": src.get("source"), "sources": sources, "limit": src.get("limit"), "sorted": src.get("sorted"),
         "files": len(inv), "bytes": sum(r["bytes"] for r in inv),
         "steps": {
             "scan": bool(inv),
@@ -43,9 +73,13 @@ def state():
             "label": bool(claude_files) or os.path.exists(JEV_OUT),
             "jev_labels": os.path.exists(JEV_OUT),
             "apply": bool(src.get("sorted")) and os.path.exists(os.path.join(DATA, "labels.json")),
+            "faces": faces is not None,
         },
+        "faces_count": len(faces.get("people", [])) if faces else 0,
         "jev_key": has_jev_key(),
-        "claude_cli": bool(shutil.which("claude")),
+        "agy_cli": agy_ok,
+        "claude_cli": claude_ok or agy_ok,
+        "label_backend": "agy" if agy_ok else ("claude" if claude_ok else None),
         "overrides": len(load(OVERRIDES, {})),
         "job": {k: job[k] for k in ("step", "running", "code", "phase", "phases", "done", "total", "started", "phase_started", "timings")}
                | {"log": job["log"][-40:], "now": time.time()},
@@ -66,10 +100,10 @@ def live_labels():
 
 def clear_library():
     """A new folder (or sample size) means the old labels no longer match."""
-    for f in (os.path.join(DATA, "labels.json"), os.path.join(DATA, "dupes.json"), JEV_OUT, OVERRIDES):
+    for f in (os.path.join(DATA, "labels.json"), os.path.join(DATA, "dupes.json"), os.path.join(DATA, "faces.json"), JEV_OUT, OVERRIDES):
         if os.path.exists(f):
             os.remove(f)
-    for d in (LABELS, os.path.join(WORK, "sheets")):
+    for d in (LABELS, os.path.join(WORK, "sheets"), os.path.join(DATA, "face_crops"), os.path.join(WORK, "faces")):
         shutil.rmtree(d, ignore_errors=True)
 
 
@@ -107,19 +141,23 @@ def run_phase(name, cmd):
 
 
 def sort_all(args):
-    source = (args.get("source") or "").strip().rstrip("/")
+    sources = parse_sources(args)
     dest = (args.get("dest") or "").strip()
     limit = int(args.get("limit") or 0)
     labeler = args.get("labeler") or "claude"
-    if not source or not os.path.isdir(os.path.expanduser(source)):
-        raise ValueError("Choose the folder with your photos first.")
-    if labeler == "claude" and not shutil.which("claude"):
-        raise ValueError("Claude Code is not installed, so it can't label the photos. Install it, or use Jev under Advanced.")
+    if not sources:
+        raise ValueError("Choose at least one folder with your photos first.")
+    missing = [s for s in sources if not os.path.isdir(s)]
+    if missing:
+        raise ValueError(f"Folder not found: {missing[0]}")
+    if labeler == "claude" and not (find_agy() or shutil.which("claude")):
+        raise ValueError("Neither Antigravity CLI (`agy`) nor Claude Code (`claude`) is installed. Install one, or use Jev under Advanced.")
     if labeler == "jev" and not has_jev_key():
         raise ValueError("Add JEV_KEY=your-key to a .env file in this folder to use Jev.")
     src = load(os.path.join(DATA, "source.json"), {})
+    prev_sources = [os.path.abspath(s) for s in (src.get("sources") or ([src["source"]] if src.get("source") else []))]
     have = os.path.exists(os.path.join(DATA, "inventory.json"))
-    need_scan = not have or src.get("source") != os.path.expanduser(source) or int(src.get("limit") or 0) != limit
+    need_scan = not have or prev_sources != sources or int(src.get("limit") or 0) != limit
     phases = (["scan"] if need_scan else []) + ["dupes", "label", "apply"]
 
     def body():
@@ -127,7 +165,7 @@ def sort_all(args):
             job.update(running=False, code=code)
         if need_scan:
             clear_library()
-            if run_phase("scan", [os.path.join(SCRIPTS, "scan.py"), source] + (["--limit", str(limit)] if limit else [])):
+            if run_phase("scan", [os.path.join(SCRIPTS, "scan.py")] + sources + (["--limit", str(limit)] if limit else [])):
                 return fail(1)
         if run_phase("dupes", [os.path.join(SCRIPTS, "dupes.py")]):
             return fail(1)
@@ -151,10 +189,13 @@ def sort_all(args):
 
 
 def run_single(step, args):
+    scan_sources = parse_sources(args)
     cmds = {
-        "scan": ["scan.py", args.get("source", "")] + (["--limit", str(args["limit"])] if args.get("limit") else []),
+        "scan": ["scan.py"] + scan_sources + (["--limit", str(args["limit"])] if args.get("limit") else []),
         "dupes": ["dupes.py"], "estimate": ["label_jev.py", "--estimate"], "jev": ["label_jev.py"],
         "claude": ["label_claude.py"], "apply": ["apply.py", args.get("dest", "")],
+        "faces": ["faces.py"] + (["--threshold", str(args["threshold"])] if args.get("threshold") else [])
+                              + (["--min-photos", str(args["min_photos"])] if args.get("min_photos") else []),
     }
     if step not in cmds:
         raise ValueError("unknown step")
@@ -167,30 +208,40 @@ def run_single(step, args):
     start_job(step, [step], body)
 
 
-def peek(source):
-    """Count what is in a folder and make a few tiny previews, right after it is picked."""
-    source = os.path.expanduser(source.strip().rstrip("/"))
-    if not os.path.isdir(source):
-        raise ValueError("That folder does not exist.")
-    photos, videos, size, pics = 0, 0, 0, []
-    for dp, dirs, fs in os.walk(source):
-        dirs[:] = [d for d in dirs if not d.startswith(".") and not d.endswith(" (sorted)")]
-        for f in fs:
-            ext = os.path.splitext(f)[1].lower()
-            if f.startswith("._"):
-                continue
-            if ext in IMG:
-                photos += 1
-                if ext in (".jpg", ".jpeg", ".png", ".heic", ".webp"):
-                    pics.append(os.path.join(dp, f))
-            elif ext in VID:
-                videos += 1
-            else:
-                continue
-            try:
-                size += os.path.getsize(os.path.join(dp, f))
-            except OSError:
-                pass
+def peek(raw_sources):
+    """Count what is in one or more folders and make a few tiny previews, right after they are picked."""
+    sources = parse_sources({"sources": raw_sources} if isinstance(raw_sources, list) else {"source": raw_sources})
+    if not sources:
+        raise ValueError("Enter at least one folder path.")
+    for s in sources:
+        if not os.path.isdir(s):
+            raise ValueError(f"That folder does not exist: {s}")
+    photos, videos, size, pics, seen = 0, 0, 0, [], set()
+    for source in sources:
+        for dp, dirs, fs in os.walk(source):
+            dirs[:] = [d for d in dirs if not d.startswith(".") and not d.endswith(" (sorted)")]
+            for f in fs:
+                ext = os.path.splitext(f)[1].lower()
+                if f.startswith("._"):
+                    continue
+                full = os.path.normpath(os.path.join(dp, f))
+                key = os.path.normcase(full)
+                if key in seen:
+                    continue
+                if ext in IMG:
+                    photos += 1
+                    seen.add(key)
+                    if ext in (".jpg", ".jpeg", ".png", ".heic", ".webp"):
+                        pics.append(full)
+                elif ext in VID:
+                    videos += 1
+                    seen.add(key)
+                else:
+                    continue
+                try:
+                    size += os.path.getsize(full)
+                except OSError:
+                    pass
     shutil.rmtree(PEEK, ignore_errors=True)
     os.makedirs(PEEK)
     from PIL import Image, ImageOps
@@ -211,8 +262,60 @@ def peek(source):
                 out.append(f"peek/{i}.jpg?{stamp}")
         except Exception:
             pass
-    return {"source": source, "photos": photos, "videos": videos, "bytes": size, "previews": out,
-            "suggested_dest": source + " (sorted)"}
+    display = sources[0] if len(sources) == 1 else f"{sources[0]} (+{len(sources) - 1} more)"
+    suggested = (
+        os.path.join(os.path.dirname(sources[0].rstrip("/\\")), "Sorted Photos")
+        if len(sources) > 1
+        else sources[0] + " (sorted)"
+    )
+    return {"source": display, "sources": sources, "photos": photos, "videos": videos, "bytes": size, "previews": out,
+            "suggested_dest": suggested}
+
+
+def rename_person(old_label, new_label):
+    """Rename a copied folder inside By Person/ and keep faces.json & faces.csv in sync."""
+    import csv as _csv
+    old_label = (old_label or "").strip()
+    new_label = re.sub(r'[<>:"/\\|?*]+', " ", (new_label or "").strip()).strip(" .")
+    if not old_label or not new_label:
+        raise ValueError("Enter a valid folder name.")
+    if old_label in ("_Other faces", "_No face detected"):
+        raise ValueError("That system group cannot be renamed.")
+    if old_label == new_label:
+        return
+    faces_path = os.path.join(DATA, "faces.json")
+    meta = load(faces_path)
+    if not meta:
+        raise ValueError("Run face recognition first.")
+    people = meta.get("people", [])
+    target = next((p for p in people if p["label"] == old_label), None)
+    if not target:
+        raise ValueError(f"Person not found: {old_label}")
+    if any(p["label"].lower() == new_label.lower() and p is not target for p in people):
+        raise ValueError(f'A group named "{new_label}" already exists.')
+    dest = meta.get("dest") or ""
+    old_dir = os.path.join(dest, old_label)
+    new_dir = os.path.join(dest, new_label)
+    if os.path.isdir(old_dir):
+        if os.path.exists(new_dir):
+            raise ValueError(f'Folder "{new_label}" already exists in By Person.')
+        os.rename(old_dir, new_dir)
+    target["label"] = new_label
+    save(faces_path, meta)
+    csv_path = os.path.join(dest, "faces.csv")
+    if os.path.isfile(csv_path):
+        rows = []
+        with open(csv_path, encoding="utf-8") as f:
+            reader = _csv.DictReader(f)
+            fields = reader.fieldnames
+            for row in reader:
+                parts = [new_label if x.strip() == old_label else x.strip() for x in row["folders"].split(";") if x.strip()]
+                row["folders"] = "; ".join(parts)
+                rows.append(row)
+        with open(csv_path, "w", newline="", encoding="utf-8") as f:
+            w = _csv.DictWriter(f, fieldnames=fields)
+            w.writeheader()
+            w.writerows(rows)
 
 
 def open_path(path, reveal=False):
@@ -334,7 +437,7 @@ class H(SimpleHTTPRequestHandler):
             elif p == "/api/run":
                 run_single(body.get("step"), body)
             elif p == "/api/peek":
-                return self.send_json(peek(body.get("source", "")))
+                return self.send_json(peek(body.get("sources") if body.get("sources") is not None else body.get("source", "")))
             elif p == "/api/categories":
                 cats = body["categories"]
                 keys = [c["key"] for c in cats]
@@ -351,6 +454,8 @@ class H(SimpleHTTPRequestHandler):
                 labels = load(os.path.join(DATA, "labels.json"), {})
                 labels[str(body["id"])] = body["key"]
                 save(os.path.join(DATA, "labels.json"), labels)
+            elif p == "/api/rename-person":
+                rename_person(body.get("old_label"), body.get("new_label"))
             elif p == "/api/open":
                 src = load(os.path.join(DATA, "source.json"), {})
                 if body.get("id") is not None:
@@ -359,7 +464,10 @@ class H(SimpleHTTPRequestHandler):
                 elif src.get("sorted"):
                     folder = body.get("folder")
                     path = os.path.join(src["sorted"], folder) if folder else src["sorted"]
-                    open_path(path if os.path.isdir(path) else src["sorted"])
+                    if os.path.isfile(path):
+                        open_path(path)
+                    else:
+                        open_path(path if os.path.isdir(path) else src["sorted"])
                 else:
                     raise ValueError("Sort first, then the folders can be opened.")
             elif p == "/api/pick":

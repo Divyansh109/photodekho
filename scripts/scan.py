@@ -23,12 +23,17 @@ sys.path.insert(0, os.path.dirname(__file__))
 from common import DATA, IMG, THUMBS, VID, save
 
 ap = argparse.ArgumentParser()
-ap.add_argument("source")
+ap.add_argument("sources", nargs="+", help="one or more photo folders to scan")
 ap.add_argument("--limit", type=int, default=0, help="only scan a random sample of N files")
 args = ap.parse_args()
-src = os.path.expanduser(args.source)
-if not os.path.isdir(src):
-    sys.exit(f"Folder not found: {src}")
+sources = []
+for raw in args.sources:
+    p = os.path.abspath(os.path.expanduser(raw.strip().strip('"').strip("'")))
+    if not os.path.isdir(p):
+        sys.exit(f"Folder not found: {p}")
+    if p not in sources:
+        sources.append(p)
+src_display = sources[0] if len(sources) == 1 else f"{sources[0]} (+{len(sources) - 1} more)"
 
 HAS_FFMPEG = shutil.which("ffmpeg") and shutil.which("ffprobe")
 MINI = os.path.join(DATA, "mini")  # 72px copies for the animation, so hundreds can move smoothly
@@ -121,10 +126,21 @@ def process(args):
     return rec
 
 
-files = sorted(os.path.join(dp, f) for dp, _, fs in os.walk(src) for f in fs
-               if os.path.splitext(f)[1].lower() in IMG | VID and not f.startswith("._"))
+seen = set()
+files = []
+for sdir in sources:
+    for dp, dirs, fs in os.walk(sdir):
+        dirs[:] = [d for d in dirs if not d.startswith(".") and not d.endswith(" (sorted)")]
+        for f in fs:
+            if os.path.splitext(f)[1].lower() in IMG | VID and not f.startswith("._"):
+                full = os.path.normpath(os.path.join(dp, f))
+                key = os.path.normcase(full)
+                if key not in seen:
+                    seen.add(key)
+                    files.append(full)
+files.sort()
 if not files:
-    sys.exit("No photos or videos found in that folder.")
+    sys.exit("No photos or videos found in those folders.")
 if args.limit and args.limit < len(files):
     files = sorted(random.Random(0).sample(files, args.limit))
 print(f"Scanning {len(files)} files...", flush=True)
@@ -141,7 +157,7 @@ with ThreadPoolExecutor(8) as ex:
             print(f"  {n}/{len(files)}", flush=True)
 
 save(os.path.join(DATA, "inventory.json"), recs)
-save(os.path.join(DATA, "source.json"), {"source": src, "limit": args.limit})
+save(os.path.join(DATA, "source.json"), {"source": src_display, "sources": sources, "limit": args.limit})
 bad = [r["name"] for r in recs if "error" in r]
 print(f"Done: {len(recs)} files ({sum(r['kind'] == 'video' for r in recs)} videos), "
       f"{sum(r['bytes'] for r in recs) / 1e9:.1f} GB" + (f", {len(bad)} unreadable: {bad[:5]}" if bad else ""))

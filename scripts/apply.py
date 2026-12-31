@@ -12,13 +12,20 @@ sys.path.insert(0, os.path.dirname(__file__))
 from common import CATEGORIES, DATA, JEV_OUT, LABELS, WORK, categories, load, save
 
 OVERRIDES = os.path.join(WORK, "overrides.json")
-src_dir = load(os.path.join(DATA, "source.json"), {}).get("source", "")
-default = os.path.join(os.path.dirname(src_dir.rstrip("/")), os.path.basename(src_dir.rstrip("/")) + " (sorted)") if src_dir else ""
+src_info = load(os.path.join(DATA, "source.json"), {})
+src_dirs = src_info.get("sources") or ([src_info["source"]] if src_info.get("source") else [])
+src_dir = src_dirs[0] if src_dirs else ""
+if len(src_dirs) > 1:
+    default = os.path.join(os.path.dirname(src_dir.rstrip("/\\")), "Sorted Photos")
+else:
+    default = os.path.join(os.path.dirname(src_dir.rstrip("/\\")), os.path.basename(src_dir.rstrip("/\\")) + " (sorted)") if src_dir else ""
 dest = os.path.expanduser(sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] else default)
 if not dest:
     sys.exit('Usage: python scripts/apply.py "/where/to/put/Sorted"')
-if src_dir and os.path.abspath(dest).startswith(os.path.abspath(src_dir) + os.sep):
-    sys.exit("Put the sorted folders outside the photos folder, or the next scan would count them twice.")
+dest_abs = os.path.abspath(dest)
+for sd in src_dirs:
+    if dest_abs.startswith(os.path.abspath(sd) + os.sep) or dest_abs == os.path.abspath(sd):
+        sys.exit("Put the sorted folders outside your photos folders, or the next scan would count them twice.")
 recs = load(os.path.join(DATA, "inventory.json"))
 cats = {c["key"]: c for c in categories()}
 dupes = load(os.path.join(DATA, "dupes.json"), [])
