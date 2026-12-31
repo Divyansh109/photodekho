@@ -6,6 +6,12 @@ Point an AI assistant at your camera roll. It looks at every photo and video, so
 
 <sub>The demo above uses drawn placeholder images, not real photos.</sub>
 
+> **No Antigravity / No Claude login / No API key?**
+> Use the [**`opensource` branch**](https://github.com/Divyansh109/Claude-Photo-Organizer-/tree/opensource) — it adds **100% local open-source sorting** via **Ollama** (e.g. `llava`, `qwen2.5vl`) or **offline zero-shot CLIP** (`openai/clip-vit-base-patch32`), alongside local **YuNet + SFace** face recognition:
+> ```powershell
+> git clone -b opensource https://github.com/Divyansh109/Claude-Photo-Organizer-.git
+> ```
+
 ## Features
 
 - **AI sorting (Antigravity CLI or Claude Code):** sorts photos and videos into folders like Selfies, People & family, Food, Travel, Screenshots, Talking videos, and Screen recordings. Automatically uses your signed-in **Antigravity CLI (`agy`)** when available, or falls back to **Claude Code (`claude`)**.
@@ -23,6 +29,7 @@ Point an AI assistant at your camera roll. It looks at every photo and video, so
   - **Antigravity CLI (`agy`)** — used automatically when installed (uses your signed-in Antigravity account; no Claude login or API key needed), **or**
   - **Claude Code (`claude`)** — set `LABEL_BACKEND=claude` to force Claude Code, **or**
   - **Jev (optional, paid)** — add `JEV_KEY=your-key` to `.env` and select Jev under **Advanced**
+  - **No login / 100% local?** Switch to the [**`opensource` branch**](https://github.com/Divyansh109/Claude-Photo-Organizer-/tree/opensource) for **Ollama** or **offline CLIP**.
 - **ffmpeg** *(optional, recommended)* — enables video thumbnail previews (without it, videos get grey placeholder previews)
 
 ---
