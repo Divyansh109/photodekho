@@ -14,7 +14,10 @@ Point an AI assistant at your camera roll. It looks at every photo and video, so
 
 ## Features
 
-- **AI sorting (Antigravity CLI or Claude Code):** sorts photos and videos into folders like Selfies, People & family, Food, Travel, Screenshots, Talking videos, and Screen recordings. Automatically uses your signed-in **Antigravity CLI (`agy`)** when available, or falls back to **Claude Code (`claude`)**.
+- **Connect AI modal (one-click setup):** click the provider pill in the top bar to switch between **Antigravity (`agy`)**, **Claude (`claude`)**, and **Open Source** (**Ollama** local vision model or **Offline CLIP**). Missing Ollama is installed, started, and the model pulled automatically in the background (with `num_ctx: 1024` stability tuning for 4 GB GPUs); missing CLIP packages install in the background and optionally trigger analysis immediately.
+- **Native multi-folder picker:** click **Browse folder** / **Add folder** (native dialog on Windows, macOS, and Linux `zenity`) to select multiple folders at once, view combined totals, detect cross-folder duplicates, and sort everything into one dashboard.
+- **Safe copy-only delete:** remove unwanted duplicate copies (`_Review/duplicates`), whole folders, `By Person` groups, or individual photos directly from the dashboard. Path-traversal guards guarantee **only sorted copies** are deleted — original source folders are never touched.
+- **AI sorting (Antigravity CLI, Claude Code, Ollama, or Offline CLIP):** sorts photos and videos into folders like Selfies, People & family, Food, Travel, Screenshots, Talking videos, and Screen recordings.
 - **Local face recognition ("By person"):** detects and clusters faces 100% locally on CPU using OpenCV's **YuNet** detector + **SFace** recognizer. Copies photos into `By Person/Person 1/`, `Person 2/`, etc., shows face avatars and preview strips right on the dashboard, lets you **rename** person folders from the UI, and generates a `people_guide.jpg` contact sheet and `faces.csv`.
 - **Duplicate detection:** finds exact duplicates (`sha256`) and near-duplicates (bursts / re-saved screenshots via perceptual hash + pixel check) and copies extras to `_Review/duplicates`.
 - **Never touches your originals:** your source folder is strictly read-only. All sorted folders and `By Person/` folders are created as copies in a separate output folder.
@@ -130,6 +133,10 @@ Replace `.venv/Scripts/python.exe` with `.venv/bin/python` on macOS/Linux.
 
 | Variable | Default | Description |
 |---|---|---|
+| `OLLAMA_HOST` | `http://127.0.0.1:11434` | Local Ollama server URL |
+| `OLLAMA_MODEL` | `llava` | Ollama vision model (`llava`, `moondream`, `qwen2.5vl`, etc.) |
+| `OLLAMA_NUM_CTX` | `1024` | Context window for Ollama (prevents VRAM overflow on 4 GB GPUs) |
+| `CLIP_MODEL` | `openai/clip-vit-base-patch32` | Hugging Face CLIP model for offline zero-shot sorting |
 | `PORT` | `8765` | Local dashboard port |
 | `LABEL_BACKEND` | auto (`agy` then `claude`) | Force `agy` or `claude` |
 | `AGY_MODEL` | `gemini-4-hydrogen-low` | Antigravity CLI model used for contact-sheet labeling |
@@ -152,6 +159,7 @@ scripts/
   dupes.py           Exact & near-duplicate detection
   sheets.py          Contact-sheet generator (30 thumbnails/sheet)
   label_claude.py    Headless batch labeler (Antigravity `agy` or Claude `claude`)
+  label_local.py     100% local open-source labeler (Ollama or Offline CLIP)
   label_jev.py       Optional Jev API labeler
   apply.py           Copies files into sorted folders + sorted.csv / duplicates.csv
   faces.py           Local YuNet + SFace face clustering + By Person folders

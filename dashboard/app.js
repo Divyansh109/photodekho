@@ -64,8 +64,15 @@ let S = {};                                 // server state
 let mode = "loading";                       // setup | running | done
 let viewMode = "folders";                   // folders | people
 let cats = [], catBy = {}, items = [], byId = {}, dupeIds = new Set(), labels = {}, facesData = null;
-const labelerName = () => S.agy_cli ? "Antigravity" : "Claude";
-const pick = { source: null, sources: [], dest: null, peek: null, advanced: false, labeler: "claude", sample: false, typing: null };
+const labelerName = () => {
+  const active = S.label_backend || pick.labeler;
+  if (active === "ollama") return "Ollama";
+  if (active === "clip") return "Local CLIP";
+  if (active === "jev") return "Jev";
+  if (active === "claude") return "Claude";
+  return S.agy_cli ? "Antigravity" : "Claude";
+};
+const pick = { source: null, sources: [], sourcesDone: false, dest: null, peek: null, advanced: false, labeler: "claude", sample: false, typing: null };
 let tiles = [], run = "idle", order = [], released = 0, landed = 0, t0 = 0;
 const queue = [], flown = new Set();
 const stats = { photos: 0, videos: 0, dupes: 0, saved: 0 };
@@ -119,6 +126,18 @@ function setHeader() {
   $("peopleBadge").textContent = fmt(pCount);
   $("peopleBadge").hidden = !pCount;
   $("go").querySelector("span").textContent = mode === "done" ? `Replay sort` : `Sort with ${labelerName()}`;
+  const connDot = $("connDot"), connLabel = $("connLabel");
+  if (connDot && connLabel) {
+    const names = { agy: "Antigravity", claude: "Claude", ollama: "Ollama", clip: "Local CLIP" };
+    const b = S.label_backend;
+    const ready = b === "agy" ? !!S.agy_cli
+      : b === "claude" ? !!S.claude_raw_cli
+      : b === "ollama" ? (!!S.ollama_ok && !!(S.ollama_models && S.ollama_models.length))
+      : b === "clip" ? !!S.clip_ok
+      : false;
+    connDot.className = "conn-dot" + (ready ? " ok" : " warn");
+    connLabel.textContent = b && names[b] ? (ready ? names[b] : `${names[b]} (setup)`) : "Connect AI";
+  }
   $("k-checked-s").textContent = items.length && mode !== "setup" ? size(items.reduce((s, r) => s + r.bytes, 0)) + " in total" : "photos & videos";
   document.body.dataset.mode = mode;
   applyView();
@@ -160,8 +179,20 @@ function renderPeopleStrip(visible) {
 /* ---------- folder cards ---------- */
 function card(c) {
   const wide = c.key === "_dupes";
-  const e = el("button", { class: "card" + (wide ? " wide review" : ""), onclick: () => mode === "setup" ? null : openFolder(c) },
-    el("div", { class: "ch" }, el("span", {}, c.emoji || "📁"), el("span", { class: "name" }, c.label), el("span", { class: "mx-count" }, "0")),
+  const delBtn = !DEMO && S.sorted ? el("button", {
+    class: "card-del",
+    title: wide ? "Delete all duplicate copies" : `Delete all copies in ${c.label}`,
+    "aria-label": wide ? "Delete all duplicate copies" : `Delete ${c.label} folder copies`,
+    onclick: e => { e.stopPropagation(); confirmAndDeleteFolder(c, wide ? "dupes" : "category"); },
+  }, icon("trash")) : null;
+  const e = el("div", {
+    class: "card" + (wide ? " wide review" : ""),
+    role: "button",
+    tabindex: "0",
+    onclick: () => mode === "setup" ? null : openFolder(c),
+    onkeydown: ev => { if ((ev.key === "Enter" || ev.key === " ") && mode !== "setup") { ev.preventDefault(); openFolder(c); } },
+  },
+    el("div", { class: "ch" }, el("span", {}, c.emoji || "📁"), el("span", { class: "name" }, c.label), el("span", { class: "mx-count" }, "0"), delBtn),
     el("div", { class: "grid" }, Array.from({ length: wide ? 24 : 12 }, () => el("div", { class: "slot" }))));
   Object.assign(c, { el: e, badge: e.querySelector(".mx-count"), slots: [...e.querySelectorAll(".slot")], queued: 0, landed: [] });
   return e;
@@ -394,7 +425,7 @@ function renderPanel() {
 
 function setupCard() {
   const box = el("div", { class: "setup mx-rise" });
-  const mac = S.platform === "darwin";
+  const canPick = S.can_pick || S.platform === "darwin";
   const pathBox = (key, placeholder) => {
     const input = el("input", { class: "field", placeholder, value: pick[key] || "" });
     const use = el("button", { class: "mx-btn small solid", onclick: () => choose(key, input.value.trim()) }, "Use");
@@ -404,46 +435,69 @@ function setupCard() {
   };
   const typeLink = key => el("button", { class: "linkish", onclick: () => { pick.typing = key; renderPanel(); } }, "or type a path");
 
-  // 1. photos (supports 1 or multiple folders)
-  if (!pick.source) {
+  // 1. photos (supports selecting 1 or multiple folders at the same time)
+  if (!pick.sourcesDone) {
     box.append(el("div", { class: "q" }, el("span", { class: "n" }, "1"), el("div", {},
       el("h2", {}, "Choose your photos"),
-      el("p", {}, "Enter one folder or multiple folders (one path per line). Nothing in them gets moved or deleted."))));
-    const area = el("textarea", {
-      class: "field-multi",
-      placeholder: "D:\\Photos\\Trip 1\nD:\\Photos\\Trip 2",
-      value: (pick.sources || []).join("\n"),
-    });
-    const useMulti = () => {
-      const list = area.value.split(/[\r\n;]+/).map(s => s.trim().replace(/^["']|["']$/g, "")).filter(Boolean);
-      if (!list.length) return toast("Enter at least one folder path.");
-      choose("source", list);
-    };
-    area.onkeydown = e => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) useMulti(); };
-    setTimeout(() => area.focus(), 30);
-    if (mac && pick.typing !== "source") {
-      box.append(el("div", { class: "acts" },
-        el("button", { class: "mx-btn solid big-btn", onclick: () => pickFolder("source") }, icon("folder"), "Choose folder"),
-        el("button", { class: "linkish", onclick: () => { pick.typing = "source"; renderPanel(); } }, "or enter multiple paths")));
-    } else {
-      box.append(el("div", { class: "multi-typed" }, area,
-        el("div", { class: "multi-acts" },
-          el("small", {}, "One folder path per line"),
-          el("button", { class: "mx-btn small solid", onclick: useMulti }, "Use folders"))));
+      el("p", {}, "Add one or multiple folders to sort them together into one dashboard. Originals are never moved or deleted."))));
+
+    if (pick.sources.length) {
+      box.append(el("div", { class: "src-queue" }, pick.sources.map((p, idx) =>
+        el("div", { class: "src-item", title: p },
+          icon("folder"),
+          el("span", { class: "path" }, tilde(p)),
+          el("button", { class: "rm", "aria-label": `Remove ${p}`, onclick: () => removeSource(idx) }, icon("x"))))));
     }
-    if (S.source && S.source !== pick.source) {
+
+    const input = el("input", {
+      class: "field",
+      placeholder: pick.sources.length ? "Add another folder path…" : "Paste a folder path (or Browse)",
+      "aria-label": "Folder path",
+    });
+    const addTyped = () => {
+      const list = input.value.split(/[\r\n;]+/).map(s => s.trim().replace(/^["']|["']$/g, "")).filter(Boolean);
+      if (!list.length) return toast("Enter or browse for a folder path first.");
+      input.value = "";
+      addSources(list);
+    };
+    input.onkeydown = e => { if (e.key === "Enter") { e.preventDefault(); addTyped(); } };
+
+    const btnRow = el("div", { class: "src-add-row" });
+    if (canPick) {
+      btnRow.append(el("button", {
+        class: "mx-btn small" + (pick.sources.length ? "" : " solid"),
+        onclick: () => pickFolder("source"),
+      }, icon("plus"), pick.sources.length ? "Add folder" : "Browse folder"));
+    }
+    btnRow.append(input, el("button", { class: "mx-btn small", onclick: addTyped }, "Add"));
+    box.append(btnRow);
+
+    if (pick.sources.length) {
+      const pk = pick.peek;
+      box.append(el("div", { class: "src-summary" },
+        el("p", { class: "meta" }, pk
+          ? `${fmt(pick.sources.length)} ${pick.sources.length === 1 ? "folder" : "folders"} · ${fmt(pk.photos)} photos · ${fmt(pk.videos)} videos · ${size(pk.bytes)}`
+          : "Counting files…"),
+        el("button", {
+          class: "mx-btn solid small",
+          disabled: !pk || (!pk.photos && !pk.videos),
+          onclick: () => { pick.sourcesDone = true; renderPanel(); setHeader(); },
+        }, "Continue", icon("right"))));
+    } else if (S.source) {
       const last = S.sources && S.sources.length ? S.sources : [S.source];
-      box.append(el("button", { class: "linkish recent", onclick: () => choose("source", last) }, `Last time: ${tilde(S.source)}`));
+      box.append(el("button", { class: "linkish recent", onclick: () => addSources(last) },
+        `Last time: ${tilde(S.source)}`));
     }
     return box;
   }
+
   const pk = pick.peek;
-  const shownSources = pick.sources && pick.sources.length ? pick.sources : [pick.source];
+  const shownSources = pick.sources.length ? pick.sources : [pick.source];
   box.append(el("div", { class: "q done" }, el("span", { class: "n" }, icon("check")), el("div", {},
-    el("h3", {}, shownSources.length > 1 ? `Photos (${shownSources.length} folders)` : "Photos"),
+    el("h3", {}, shownSources.length > 1 ? `Photos (${shownSources.length} folders combined)` : "Photos"),
     el("div", { class: "src-list" }, shownSources.map(p => el("div", { class: "picked", title: p }, icon("folder"), el("span", {}, tilde(p))))),
     pk ? el("p", { class: "meta" }, `${fmt(pk.photos)} photos · ${fmt(pk.videos)} videos · ${size(pk.bytes)}`) : el("p", { class: "meta" }, "Counting…")),
-    el("button", { class: "linkish", onclick: () => { pick.source = pick.peek = pick.dest = null; pick.sources = []; pick.typing = null; resetStageForSetup(); renderPanel(); } }, "Change")));
+    el("button", { class: "linkish", onclick: () => { pick.sourcesDone = false; pick.dest = null; renderPanel(); } }, "Edit")));
 
   // 2. where to save
   if (!pick.dest) {
@@ -451,8 +505,8 @@ function setupCard() {
       el("h2", {}, "Where should the sorted copies go?"),
       el("p", {}, "Your originals stay where they are. On a Mac the copies take no extra space."))));
     const sug = (pk && pk.suggested_dest) || pick.source + " (sorted)";
-    if (mac && pick.typing !== "dest") box.append(el("div", { class: "acts col" },
-      el("button", { class: "mx-btn solid big-btn", onclick: () => choose("dest", sug) }, icon("check"), "Next to my photos"),
+    if (canPick && pick.typing !== "dest") box.append(el("div", { class: "acts col" },
+      el("button", { class: "mx-btn solid big-btn", onclick: () => choose("dest", sug) }, icon("check"), "Use default folder"),
       el("p", { class: "meta mono", title: sug }, tilde(sug)),
       el("div", { class: "row" }, el("button", { class: "mx-btn small", onclick: () => pickFolder("dest") }, icon("folder"), "Choose another folder"), typeLink("dest"))));
     else box.append(pathBox("dest", sug), el("button", { class: "linkish", onclick: () => choose("dest", sug) }, `Use ${tilde(sug)}`));
@@ -520,27 +574,63 @@ async function saveCats(next) {
 }
 
 async function pickFolder(key) {
-  const prompt = key === "source" ? "Choose the folder with your photos" : "Choose where to save the sorted folders";
+  const prompt = key === "source" ? "Choose a folder with your photos (you can add more after)" : "Choose where to save the sorted folders";
   try {
     const r = await api("/api/pick", { prompt });
-    if (r.path) await choose(key, r.path);
+    if (r.path) {
+      if (key === "source") await addSources([r.path]);
+      else await choose(key, r.path);
+    }
   } catch (e) {}
+}
+async function addSources(paths) {
+  const incoming = (Array.isArray(paths) ? paths : [paths])
+    .map(s => String(s || "").trim().replace(/^["']|["']$/g, "")).filter(Boolean);
+  if (!incoming.length) return;
+  const merged = pick.sources.slice();
+  for (const p of incoming) {
+    if (!merged.some(x => x.toLowerCase() === p.toLowerCase())) merged.push(p);
+  }
+  await refreshSourcesPeek(merged);
+}
+async function removeSource(idx) {
+  const next = pick.sources.filter((_, i) => i !== idx);
+  if (!next.length) {
+    pick.sources = []; pick.source = null; pick.peek = null; pick.dest = null; pick.sourcesDone = false;
+    resetStageForSetup(); renderPanel(); setHeader();
+    return;
+  }
+  await refreshSourcesPeek(next);
+}
+async function refreshSourcesPeek(list) {
+  const prevSources = pick.sources.slice();
+  const prevPeek = pick.peek;
+  pick.sources = list;
+  pick.source = list[0];
+  pick.peek = null;
+  pick.dest = null;
+  renderPanel(); setHeader();
+  try {
+    const pk = await api("/api/peek", { sources: list });
+    pick.peek = pk;
+    pick.sources = pk.sources || list;
+    pick.source = pk.source;
+    if (pk.previews && pk.previews.length) buildSphere(pk.previews.map(u => () => el("img", { src: u, alt: "" })));
+  } catch (e) {
+    pick.sources = prevSources;
+    pick.source = prevSources[0] || null;
+    pick.peek = prevPeek;
+    if (!prevSources.length) resetStageForSetup();
+  }
+  renderPanel(); setHeader();
 }
 async function choose(key, pathOrList) {
   if (key === "source") {
     const list = (Array.isArray(pathOrList) ? pathOrList : String(pathOrList || "").split(/[\r\n;]+/))
       .map(s => s.trim().replace(/^["']|["']$/g, "")).filter(Boolean);
     if (!list.length) return toast("Pick at least one folder first.");
-    pick.sources = list;
-    pick.source = list[0];
-    pick.peek = null; pick.dest = null; pick.typing = null; renderPanel(); setHeader();
-    try {
-      pick.peek = await api("/api/peek", { sources: list });
-      pick.sources = pick.peek.sources || list;
-      pick.source = pick.peek.source;
-    } catch (e) { pick.source = null; renderPanel(); return; }
-    if (!pick.peek.photos && !pick.peek.videos) { toast("No photos or videos in those folders."); pick.source = null; }
-    else buildSphere(pick.peek.previews.map(u => () => el("img", { src: u, alt: "" })));
+    await refreshSourcesPeek(list);
+    if (pick.peek && (pick.peek.photos || pick.peek.videos)) pick.sourcesDone = true;
   } else {
     if (!pathOrList) return toast("Pick a folder first.");
     pick[key] = pathOrList; pick.typing = null;
@@ -560,8 +650,11 @@ function resetStageForSetup() {
 function sortWithClaude() {
   if (mode === "running") return;
   if (mode === "done") return replay();
-  if (!pick.source) return S.platform === "darwin" ? pickFolder("source") : (pick.typing = "source", renderPanel());
-  if (!pick.dest) return S.platform === "darwin" ? pickFolder("dest") : (pick.typing = "dest", renderPanel());
+  if (!pick.sourcesDone) {
+    if (pick.sources.length) { pick.sourcesDone = true; renderPanel(); return; }
+    return (S.can_pick || S.platform === "darwin") ? pickFolder("source") : (pick.typing = "source", renderPanel());
+  }
+  if (!pick.dest) return (S.can_pick || S.platform === "darwin") ? pickFolder("dest") : (pick.typing = "dest", renderPanel());
   startSorting();
 }
 
@@ -718,20 +811,84 @@ function openFolders() {
         el("button", { class: "mx-btn solid", onclick: saveIt }, "Save folders")))));
 }
 
+function confirmDelete(title, message, confirmLabel = "Delete copies") {
+  return new Promise(res => {
+    const scrim = el("div", { class: "fb-scrim", style: "z-index:9999", onclick: e => { if (e.target === scrim) done(false); } });
+    const done = v => { scrim.remove(); res(v); };
+    scrim.append(el("div", { class: "fb-dialog pc", role: "dialog", "aria-label": title },
+      el("div", { class: "fb-head" }, el("h2", {}, title), el("button", { class: "mx-icon", onclick: () => done(false), "aria-label": "Close" }, icon("x"))),
+      el("div", { class: "pc-list" }, el("div", { class: "pc-choice" },
+        el("div", {}, el("b", {}, "Deletes sorted copies only"),
+          el("p", {}, message)),
+        el("button", { class: "mx-btn danger-solid", onclick: () => done(true) }, icon("trash"), confirmLabel))),
+      el("p", { class: "pc-note" }, "Your original photos in the source folder are never deleted or modified.")));
+    $("overlay").append(scrim);
+    paintIcons(scrim);
+  });
+}
+
+async function confirmAndDeleteFolder(c, kind, reopen = false) {
+  const isDupes = kind === "dupes";
+  const folderName = isDupes ? "_Review/duplicates" : c.label.replace(/&/g, "and").replace(/\//g, "-");
+  const all = items.filter(i => isDupes ? i.dupe : !i.dupe && i.cat === c.key);
+  const msg = isDupes
+    ? `Remove all ${fmt(all.length)} duplicate copies inside _Review/duplicates (${size(all.reduce((s, r) => s + r.bytes, 0))})?`
+    : `Remove the "${folderName}" folder and its ${fmt(all.length)} sorted copies inside your output folder?`;
+  if (!await confirmDelete(isDupes ? "Delete all duplicates?" : `Delete "${c.label}" copies?`, msg, isDupes ? "Delete duplicates" : "Delete folder")) return;
+  try {
+    const res = await api("/api/delete", { mode: "folder", kind, folder: folderName, key: c.key });
+    S = res.state || S;
+    await loadLibrary(true);
+    fillStatic(); showDone(false); setHeader();
+    if (reopen) closeAll();
+    toast(`Deleted ${fmt(res.deleted_files)} copied ${res.deleted_files === 1 ? "file" : "files"} (${size(res.freed_bytes)} freed). Originals untouched.`);
+  } catch (e) {}
+}
+
+async function confirmAndDeletePhoto(it, kind, folderName, list, afterFn) {
+  const msg = kind === "person"
+    ? `Remove "${it.name}" from By Person/${folderName}?`
+    : `Remove the sorted copy of "${it.name}" from ${kind === "dupes" ? "_Review/duplicates" : folderName}?`;
+  if (!await confirmDelete(`Delete "${it.name}" copy?`, msg, "Delete copy")) return false;
+  try {
+    const res = await api("/api/delete", { mode: "photo", id: it.id, kind, folder: folderName });
+    S = res.state || S;
+    await loadLibrary(true);
+    fillStatic(); showDone(false); setHeader();
+    toast(`Deleted copy of ${it.name}. Original untouched.`);
+    if (afterFn) afterFn();
+    return true;
+  } catch (e) { return false; }
+}
+
 function openFolder(c) {
   if (c.key === "face-recognition" && facesData && facesData.people && facesData.people.length) {
     viewMode = "people";
     applyView();
     return;
   }
-  const all = items.filter(i => c.key === "_dupes" ? i.dupe : !i.dupe && i.cat === c.key);
+  const isDupes = c.key === "_dupes";
+  const folderName = isDupes ? "_Review/duplicates" : c.label.replace(/&/g, "and").replace(/\//g, "-");
+  const all = items.filter(i => isDupes ? i.dupe : !i.dupe && i.cat === c.key);
   const grid = el("div", { class: "browse" });
   let shown = 0;
   const more = () => {
     grid.querySelector(".more")?.remove();
     const from = shown;
-    all.slice(from, from + 120).forEach((it, k) => grid.append(el("button", { onclick: () => lightbox(all, from + k), "aria-label": it.name },
-      el("img", { src: it.src, alt: "", loading: "lazy" }), it.kind === "video" ? el("span", { class: "vid" }, "▶ " + (it.duration ? Math.round(it.duration) + "s" : "video")) : null)));
+    all.slice(from, from + 120).forEach((it, k) => {
+      const tile = el("div", { class: "tile" },
+        el("button", { onclick: () => lightbox(all, from + k, { kind: isDupes ? "dupes" : "category", folder: folderName, reopenFolder: () => openFolder(c) }), "aria-label": it.name },
+          el("img", { src: it.src, alt: "", loading: "lazy" }),
+          it.kind === "video" ? el("span", { class: "vid" }, "▶ " + (it.duration ? Math.round(it.duration) + "s" : "video")) : null),
+        !DEMO && S.sorted ? el("button", {
+          class: "del-tile",
+          title: `Delete copy of ${it.name}`,
+          "aria-label": `Delete copy of ${it.name}`,
+          onclick: e => { e.stopPropagation(); confirmAndDeletePhoto(it, isDupes ? "dupes" : "category", folderName, all, () => openFolder(c)); },
+        }, icon("trash")) : null);
+      grid.append(tile);
+    });
+    paintIcons(grid);
     shown += 120;
     if (shown < all.length) grid.append(el("button", { class: "mx-btn more", onclick: more }, `Show ${fmt(Math.min(120, all.length - shown))} more`));
   };
@@ -740,7 +897,8 @@ function openFolder(c) {
     el("div", { class: "fb-dialog wide", role: "dialog", "aria-label": c.label },
       el("div", { class: "fb-head" }, el("h2", {}, c.emoji || "📁", ` ${c.label}`, el("span", { class: "mx-count" }, fmt(all.length))),
         el("div", { class: "acts" },
-          S.sorted && !DEMO ? el("button", { class: "mx-btn small", onclick: () => api("/api/open", { folder: c.key === "_dupes" ? "_Review/duplicates" : c.label.replace(/&/g, "and").replace(/\//g, "-") }) }, icon("folder"), S.platform === "darwin" ? "Open in Finder" : "Open folder") : null,
+          S.sorted && !DEMO && all.length ? el("button", { class: "mx-btn small danger", onclick: () => confirmAndDeleteFolder(c, isDupes ? "dupes" : "category", true) }, icon("trash"), isDupes ? "Delete all duplicates" : "Delete folder") : null,
+          S.sorted && !DEMO ? el("button", { class: "mx-btn small", onclick: () => api("/api/open", { folder: folderName }) }, icon("folder"), S.platform === "darwin" ? "Open in Finder" : "Open folder") : null,
           el("button", { class: "mx-icon", onclick: closeAll, "aria-label": "Close" }, icon("x")))),
       all.length ? grid : el("p", { class: "mx-empty", style: "padding:22px" }, "Nothing in this folder yet."))));
 }
@@ -820,6 +978,12 @@ function renderPeopleBoard() {
       "aria-label": `Rename ${p.label}`,
       onclick: e => { e.stopPropagation(); renamePerson(p); },
     }, icon("pencil"));
+    const delBtn = el("button", {
+      class: "person-rename",
+      title: `Delete folder "${p.label}" copies`,
+      "aria-label": `Delete ${p.label}`,
+      onclick: e => { e.stopPropagation(); deletePersonFolder(p, false); },
+    }, icon("trash"));
     return el("div", {
       class: "person-card" + (isSystem ? " system" : ""),
       role: "button",
@@ -833,7 +997,7 @@ function renderPeopleBoard() {
         el("div", { class: "person-meta" },
           el("div", { class: "person-name" }, el("span", {}, p.label)),
           el("div", { class: "person-sub" }, `${fmt(pids.length)} ${pids.length === 1 ? "photo" : "photos"}${p.face_count ? ` · ${fmt(p.face_count)} faces` : ""}`)),
-        renameBtn),
+        renameBtn, delBtn),
       strip.length ? el("div", { class: "person-strip" }, strip.map(it => el("img", { src: it.src, alt: "", loading: "lazy" }))) : null);
   };
 
@@ -847,17 +1011,53 @@ function renderPeopleBoard() {
   root.replaceChildren(head, el("div", { class: "people-grid" }, cards));
   paintIcons(root);
 }
+async function deletePersonFolder(p, closeModal = false) {
+  const count = (p.photo_ids || []).length;
+  if (!await confirmDelete(`Delete "${p.label}" copies?`, `Remove the By Person/${p.label} folder and its ${fmt(count)} copied photos?`, "Delete folder")) return;
+  try {
+    const res = await api("/api/delete", { mode: "folder", kind: "person", folder: p.label });
+    S = res.state || S;
+    facesData = await getJSON("faces.json");
+    if (closeModal) closeAll();
+    setHeader();
+    showDone(false);
+    renderPeopleBoard();
+    toast(`Deleted ${fmt(res.deleted_files)} copied ${res.deleted_files === 1 ? "file" : "files"} from By Person/${p.label}. Originals untouched.`);
+  } catch (e) {}
+}
 function openPerson(p, isSystem) {
   const all = (p.photo_ids || []).map(id => byId[id]).filter(Boolean);
   const grid = el("div", { class: "browse" });
-  all.forEach((it, k) => grid.append(el("button", { onclick: () => lightbox(all, k), "aria-label": it.name },
-    el("img", { src: it.src, alt: "", loading: "lazy" }))));
+  const reopen = () => {
+    const fresh = p.label === "_Other faces"
+      ? { label: p.label, photo_ids: facesData?.other_photo_ids || [] }
+      : p.label === "_No face detected"
+        ? { label: p.label, photo_ids: facesData?.no_face_ids || [] }
+        : facesData?.people?.find(x => x.label === p.label);
+    if (fresh && (fresh.photo_ids || []).length) openPerson(fresh, isSystem);
+    else closeAll();
+    renderPeopleBoard();
+  };
+  all.forEach((it, k) => {
+    const tile = el("div", { class: "tile" },
+      el("button", { onclick: () => lightbox(all, k, { kind: "person", folder: p.label, reopenFolder: reopen }), "aria-label": it.name },
+        el("img", { src: it.src, alt: "", loading: "lazy" })),
+      !DEMO && S.sorted ? el("button", {
+        class: "del-tile",
+        title: `Remove ${it.name} from ${p.label}`,
+        "aria-label": `Delete copy of ${it.name}`,
+        onclick: e => { e.stopPropagation(); confirmAndDeletePhoto(it, "person", p.label, all, reopen); },
+      }, icon("trash")) : null);
+    grid.append(tile);
+  });
+  paintIcons(grid);
   overlay(el("div", { class: "fb-scrim", onclick: e => e.target === e.currentTarget && closeAll() },
     el("div", { class: "fb-dialog wide", role: "dialog", "aria-label": p.label },
       el("div", { class: "fb-head" },
         el("h2", {}, isSystem ? "📁" : "👤", ` ${p.label}`, el("span", { class: "mx-count" }, fmt(all.length))),
         el("div", { class: "acts" },
           !isSystem ? el("button", { class: "mx-btn small", onclick: () => renamePerson(p, true) }, icon("pencil"), "Rename") : null,
+          S.sorted ? el("button", { class: "mx-btn small danger", onclick: () => deletePersonFolder(p, true) }, icon("trash"), "Delete folder") : null,
           S.sorted ? el("button", { class: "mx-btn small", onclick: () => api("/api/open", { folder: `By Person/${p.label}` }) }, icon("folder"), S.platform === "darwin" ? "Open in Finder" : "Open folder") : null,
           el("button", { class: "mx-icon", onclick: closeAll, "aria-label": "Close" }, icon("x")))),
       all.length ? grid : el("p", { class: "mx-empty", style: "padding:22px" }, "No photos in this group."))));
@@ -879,7 +1079,7 @@ async function renamePerson(p, reopen = false) {
 }
 
 let lbKeys = () => {};
-function lightbox(list, i) {
+function lightbox(list, i, ctx = null) {
   const it = list[i];
   const full = DEMO ? it.src : `/api/file/${it.id}`;
   const media = it.kind === "video" && !DEMO ? el("video", { src: full, controls: true, autoplay: true, playsinline: true, poster: it.src }) : el("img", { src: full, alt: it.name });
@@ -890,21 +1090,30 @@ function lightbox(list, i) {
     toast(`Moved to ${catBy[key].label}. It moves on disk the next time you sort.`);
     fillStatic(); showDone(false);
   } }, cats.filter(c => c.kind === it.kind).map(c => el("option", { value: c.key, selected: c.key === it.cat }, `${c.emoji || ""} ${c.label}`)));
+  const delPhotoBtn = !DEMO && S.sorted && ctx ? el("button", {
+    class: "mx-btn small danger",
+    onclick: () => confirmAndDeletePhoto(it, ctx.kind, ctx.folder, list, () => {
+      box.remove();
+      document.removeEventListener("keydown", lbKeys);
+      if (ctx.reopenFolder) ctx.reopenFolder();
+    }),
+  }, icon("trash"), "Delete copy") : null;
   const box = el("div", { class: "lightbox", role: "dialog", "aria-label": it.name },
     el("div", { class: "media" }, media),
     el("div", { class: "bar" },
       el("b", {}, it.name), el("small", {}, `${size(it.bytes)}${it.taken ? " · " + new Date(it.taken * 1000).toLocaleDateString() : ""} · ${i + 1} of ${fmt(list.length)}`),
       el("span", { class: "spacer" }),
       el("small", {}, "Move to"), move,
+      delPhotoBtn,
       DEMO ? null : el("button", { class: "mx-btn small", onclick: () => api("/api/open", { id: it.id }) }, icon("reveal"), "Show original")),
-    el("button", { class: "nav prev", "aria-label": "Previous", onclick: () => i > 0 && lightbox(list, i - 1) }, icon("left")),
-    el("button", { class: "nav next", "aria-label": "Next", onclick: () => i < list.length - 1 && lightbox(list, i + 1) }, icon("right")),
+    el("button", { class: "nav prev", "aria-label": "Previous", onclick: () => i > 0 && lightbox(list, i - 1, ctx) }, icon("left")),
+    el("button", { class: "nav next", "aria-label": "Next", onclick: () => i < list.length - 1 && lightbox(list, i + 1, ctx) }, icon("right")),
     el("button", { class: "mx-icon close", "aria-label": "Close", onclick: () => { box.remove(); document.removeEventListener("keydown", lbKeys); } }, icon("x")));
   document.querySelector(".lightbox")?.remove();
   document.removeEventListener("keydown", lbKeys);
   lbKeys = e => {
-    if (e.key === "ArrowLeft" && i > 0) lightbox(list, i - 1);
-    if (e.key === "ArrowRight" && i < list.length - 1) lightbox(list, i + 1);
+    if (e.key === "ArrowLeft" && i > 0) lightbox(list, i - 1, ctx);
+    if (e.key === "ArrowRight" && i < list.length - 1) lightbox(list, i + 1, ctx);
     if (e.key === "Escape") { box.remove(); document.removeEventListener("keydown", lbKeys); }
   };
   document.addEventListener("keydown", lbKeys);
@@ -917,7 +1126,7 @@ function shuffle(a) { for (let i = a.length - 1; i > 0; i--) { const j = Math.fl
 /* ---------- start ---------- */
 function newSort() {
   mode = "setup";
-  pick.source = pick.peek = pick.dest = null; pick.sources = []; pick.typing = null;
+  pick.source = pick.peek = pick.dest = null; pick.sources = []; pick.sourcesDone = false; pick.typing = null;
   resetStageForSetup(); setHeader(); renderPanel();
   setPill(null, "Choose your photos");
 }
@@ -960,7 +1169,167 @@ async function init() {
   }
   if (params.has("auto") && mode === "done") setTimeout(replay, 1200);
 }
+function openConnectModal(initialTab = null) {
+  const cfg = S.config || {};
+  let tab = initialTab || (["ollama", "clip"].includes(S.label_backend) ? "opensource" : (S.label_backend === "claude" ? "claude" : "agy"));
+  let osMode = (cfg.provider === "clip" || (S.clip_ok && !S.ollama_ok)) ? "clip" : "ollama";
+  const form = {
+    agy_model: cfg.agy_model || "gemini-4-hydrogen-low",
+    claude_model: cfg.claude_model || "sonnet",
+    workers: cfg.workers || 4,
+    ollama_host: cfg.ollama_host || "http://127.0.0.1:11434",
+    ollama_model: cfg.ollama_model || (S.ollama_models && S.ollama_models[0]) || "llava",
+    clip_model: cfg.clip_model || "openai/clip-vit-base-patch32",
+    run_analysis: !!(S.steps && S.steps.scan),
+    force_relabel: false,
+  };
+  let connTimer = null;
+
+  const dialog = el("div", { class: "fb-dialog", role: "dialog", "aria-label": "Connect AI", style: "width:min(680px,100%)" });
+  const scrim = el("div", { class: "fb-scrim", onclick: e => { if (e.target === scrim) close(); } }, dialog);
+  const close = () => { clearInterval(connTimer); scrim.remove(); };
+
+  const submitConnect = async () => {
+    const provider = tab === "opensource" ? osMode : tab;
+    try {
+      const res = await api("/api/connect", { provider, ...form });
+      S = res.state || S;
+      pick.labeler = provider;
+      setHeader();
+      if (!res.started_job) {
+        toast(`Connected to ${provider === "agy" ? "Antigravity" : provider === "claude" ? "Claude" : provider === "ollama" ? "Ollama" : "Offline CLIP"}.`);
+        close();
+        return;
+      }
+      render();
+      clearInterval(connTimer);
+      connTimer = setInterval(async () => {
+        try { S = await fetch("/api/state", { cache: "no-store" }).then(r => r.json()); } catch (e) { return; }
+        render();
+        if (!S.job || !S.job.running) {
+          clearInterval(connTimer);
+          setHeader();
+          if (S.job && S.job.code === 0) {
+            await loadLibrary(true);
+            fillStatic(); showDone(false); setHeader();
+            toast("Setup & background analysis complete!");
+          }
+        }
+      }, 900);
+    } catch (e) {}
+  };
+
+  const render = () => {
+    const j = S.job || {};
+    const busy = j.running && j.step === "connect";
+    const cards = el("div", { class: "conn-grid" },
+      el("button", { class: "conn-card" + (tab === "agy" ? " on" : ""), onclick: () => { tab = "agy"; render(); } },
+        el("b", {}, "Antigravity"),
+        el("small", {}, "Uses your signed-in Antigravity CLI (agy). No API key needed."),
+        el("span", { class: "conn-status" + (S.agy_cli ? " ok" : "") }, S.agy_cli ? "● Installed" : "○ Not detected")),
+      el("button", { class: "conn-card" + (tab === "claude" ? " on" : ""), onclick: () => { tab = "claude"; render(); } },
+        el("b", {}, "Claude"),
+        el("small", {}, "Uses Claude Code CLI (claude). Sign in with your Claude plan."),
+        el("span", { class: "conn-status" + (S.claude_raw_cli ? " ok" : "") }, S.claude_raw_cli ? "● Installed" : "○ Not detected")),
+      el("button", { class: "conn-card" + (tab === "opensource" ? " on" : ""), onclick: () => { tab = "opensource"; render(); } },
+        el("b", {}, "Open Source"),
+        el("small", {}, "100% local Ollama or offline CLIP. Zero login, zero API keys."),
+        el("span", { class: "conn-status" + ((S.ollama_ok || S.clip_ok) ? " ok" : "") },
+          S.ollama_ok ? "● Ollama ready" : S.clip_ok ? "● CLIP ready" : "○ Setup available")));
+
+    const fields = el("div", { class: "conn-form" });
+    if (tab === "agy") {
+      const sel = el("select", { class: "field", onchange: e => form.agy_model = e.target.value },
+        ["gemini-4-hydrogen-low", "gemini-4-hydrogen-medium", "gemini-helium-medium", "gemini-helium-high"].map(m =>
+          el("option", { value: m, selected: form.agy_model === m }, m)));
+      const wrk = el("input", { class: "field", type: "number", min: "1", max: "8", value: String(form.workers), oninput: e => form.workers = +e.target.value || 4 });
+      fields.append(el("div", { class: "two" },
+        el("label", { class: "row-lbl" }, "Antigravity model", sel),
+        el("label", { class: "row-lbl" }, "Parallel batches", wrk)),
+        el("p", { class: "note" }, "Uses your signed-in Antigravity account automatically without modifying global settings."));
+    } else if (tab === "claude") {
+      const sel = el("select", { class: "field", onchange: e => form.claude_model = e.target.value },
+        ["sonnet", "haiku", "opus"].map(m => el("option", { value: m, selected: form.claude_model === m }, m)));
+      const wrk = el("input", { class: "field", type: "number", min: "1", max: "8", value: String(form.workers), oninput: e => form.workers = +e.target.value || 4 });
+      fields.append(el("div", { class: "two" },
+        el("label", { class: "row-lbl" }, "Claude model", sel),
+        el("label", { class: "row-lbl" }, "Parallel batches", wrk)),
+        el("div", { style: "display:flex;gap:8px;align-items:center;flex-wrap:wrap" },
+          el("button", { class: "mx-btn small", onclick: () => api("/api/claude-login", {}).then(() => toast("Opened terminal. Type /login to sign in to Claude.")).catch(() => {}) }, "Open Claude login"),
+          el("button", { class: "mx-btn small", onclick: async () => { S = await fetch("/api/state", { cache: "no-store" }).then(r => r.json()); render(); toast("Status refreshed."); } }, "Recheck"),
+          el("span", { class: "note", style: "margin:0" }, "Run /login in the terminal once if prompted.")));
+    } else {
+      fields.append(el("div", { class: "mx-seg conn-subtabs" },
+        el("button", { "aria-pressed": osMode === "ollama", onclick: () => { osMode = "ollama"; render(); } }, "Ollama (Vision LLM)"),
+        el("button", { "aria-pressed": osMode === "clip", onclick: () => { osMode = "clip"; render(); } }, "Offline CLIP (Zero-shot)")));
+      if (osMode === "ollama") {
+        const host = el("input", { class: "field", value: form.ollama_host, placeholder: "http://127.0.0.1:11434", oninput: e => form.ollama_host = e.target.value });
+        const model = el("input", { class: "field", value: form.ollama_model, placeholder: "llava", oninput: e => form.ollama_model = e.target.value });
+        fields.append(el("div", { class: "two" },
+          el("label", { class: "row-lbl" }, "Ollama server URL", host),
+          el("label", { class: "row-lbl" }, "Vision model name", model)),
+          el("p", { class: "note" }, S.ollama_ok
+            ? (S.ollama_models?.length ? `Installed models: ${S.ollama_models.join(", ")}. Missing models are pulled automatically in background.` : "Ollama is running. Clicking Setup will pull this model in the background.")
+            : S.ollama_cli
+              ? "Ollama is installed. Clicking the button below starts Ollama and pulls this model in the background."
+              : "Not installed yet — clicking the button below installs Ollama, starts it, and pulls this model automatically in the background (uses winget / official installer)."));
+      } else {
+        const model = el("input", { class: "field", value: form.clip_model, placeholder: "openai/clip-vit-base-patch32", oninput: e => form.clip_model = e.target.value });
+        fields.append(el("label", { class: "row-lbl" }, "Hugging Face CLIP model", model),
+          el("p", { class: "note" }, S.clip_ok
+            ? "PyTorch + Transformers already installed. Works 100% offline with zero login."
+            : "Clicking Setup & connect installs PyTorch + Transformers (~1–2 min) in the background, then runs offline with zero login."));
+      }
+    }
+
+    if (S.steps && S.steps.scan) {
+      fields.append(el("div", { class: "conn-checks" },
+        el("label", {}, el("input", { type: "checkbox", checked: form.run_analysis, onchange: e => form.run_analysis = e.target.checked }),
+          `Run analysis in background on current ${fmt(S.files || 0)} files right after setup`),
+        el("label", {}, el("input", { type: "checkbox", checked: form.force_relabel, onchange: e => form.force_relabel = e.target.checked }),
+          "Re-label all files from scratch (clear previous cached labels)")));
+    }
+
+    const logBox = (j.step === "connect" && j.log && j.log.length)
+      ? el("pre", { class: "conn-log" }, j.log.slice(-14).join("\n"))
+      : null;
+    const progressBar = busy
+      ? el("div", { class: "pbar", style: "margin:0 22px 10px" }, el("i", { style: `width:${j.total ? Math.round(j.done / j.total * 100) : 25}%` }))
+      : null;
+
+    const needOllamaInstall = tab === "opensource" && osMode === "ollama" && !S.ollama_ok && !S.ollama_cli;
+    const needClipInstall = tab === "opensource" && osMode === "clip" && !S.clip_ok;
+    const btnText = busy
+      ? `Running (${j.phase || "setup"})…`
+      : needOllamaInstall
+        ? (form.run_analysis && S.steps && S.steps.scan ? "Install Ollama & run" : "Install Ollama")
+        : needClipInstall
+          ? (form.run_analysis && S.steps && S.steps.scan ? "Install CLIP & run" : "Install CLIP")
+          : form.run_analysis && S.steps && S.steps.scan
+            ? "Setup & run analysis"
+            : "Save & connect";
+
+    dialog.replaceChildren(...[
+      el("div", { class: "fb-head" }, el("h2", {}, "Connect AI Provider"), el("button", { class: "mx-icon", onclick: close, "aria-label": "Close" }, icon("x"))),
+      cards,
+      fields,
+      progressBar,
+      logBox,
+      el("div", { class: "fb-foot" },
+        el("span", { class: "note", style: "margin:0" }, busy ? "Running in background — you can close this window anytime." : "Saved locally in work/config.json (never committed)."),
+        el("span", { class: "spacer" }),
+        el("button", { class: "mx-btn ghost", onclick: close }, "Close"),
+        el("button", { class: "mx-btn solid", disabled: busy, onclick: submitConnect }, btnText)),
+    ].filter(Boolean));
+    paintIcons(dialog);
+  };
+
+  render();
+  overlay(scrim);
+}
+
 $("go").onclick = sortWithClaude;
+$("btnConnect").onclick = () => openConnectModal();
 $("btnNew").onclick = newSort;
 $("btnFaces").onclick = runFaceGrouping;
 $("tabFolders").onclick = () => { viewMode = "folders"; applyView(); };

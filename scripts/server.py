@@ -6,7 +6,7 @@ build folders) with live progress, edit folders, browse photos at full size, mov
 photo to another folder, and open folders in Finder.
 Listens on 127.0.0.1 only: nothing is reachable from other computers.
 """
-import glob, hashlib, io, json, mimetypes, os, random, re, shutil, subprocess, sys, threading, time, urllib.parse
+import glob, hashlib, importlib.util, io, json, mimetypes, os, random, re, shutil, subprocess, sys, threading, time, urllib.parse, urllib.request
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(__file__))
@@ -16,8 +16,19 @@ PORT = int(os.environ.get("PORT", 8765))
 DASH = os.path.join(ROOT, "dashboard")
 PEEK = os.path.join(DASH, "peek")
 OVERRIDES = os.path.join(WORK, "overrides.json")
+CONFIG_PATH = os.path.join(WORK, "config.json")
 SCRIPTS = os.path.join(ROOT, "scripts")
 PY = sys.executable
+DEFAULT_CONFIG = {
+    "provider": "auto",  # "auto" | "agy" | "claude" | "ollama" | "clip"
+    "agy_model": "gemini-4-hydrogen-low",
+    "claude_model": "sonnet",
+    "workers": 4,
+    "ollama_host": "http://127.0.0.1:11434",
+    "ollama_model": "llava",
+    "clip_model": "openai/clip-vit-base-patch32",
+}
+_ollama_cache = {"ts": 0.0, "host": "", "ok": False, "models": []}
 job = {"step": None, "running": False, "log": [], "code": None, "phase": None, "phases": [], "done": 0, "total": 0,
        "started": None, "phase_started": None, "timings": {}}
 
@@ -55,14 +66,114 @@ def parse_sources(args):
     return out
 
 
+def load_config():
+    cfg = dict(DEFAULT_CONFIG)
+    saved = load(CONFIG_PATH, {})
+    if isinstance(saved, dict):
+        cfg.update({k: v for k, v in saved.items() if k in DEFAULT_CONFIG and v is not None})
+    return cfg
+
+
+def save_config(patch):
+    cfg = load_config()
+    for k, v in patch.items():
+        if k in DEFAULT_CONFIG and v is not None:
+            cfg[k] = v
+    cfg["workers"] = max(1, min(8, int(cfg.get("workers") or 4)))
+    cfg["ollama_host"] = str(cfg.get("ollama_host") or "http://127.0.0.1:11434").strip().rstrip("/")
+    save(CONFIG_PATH, cfg)
+    return cfg
+
+
+def has_clip():
+    return bool(importlib.util.find_spec("torch") and importlib.util.find_spec("transformers"))
+
+
+def find_ollama():
+    p = shutil.which("ollama")
+    if p:
+        return p
+    if sys.platform.startswith("win"):
+        for candidate in (
+            os.path.expandvars(r"%LOCALAPPDATA%\Programs\Ollama\ollama.exe"),
+            r"C:\Program Files\Ollama\ollama.exe",
+        ):
+            if os.path.isfile(candidate):
+                return candidate
+    return None
+
+
+def wait_for_ollama(host, timeout=25):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        ok, models = ollama_status(host, force=True)
+        if ok:
+            return True, models
+        time.sleep(1.0)
+    return False, []
+
+
+def ollama_status(host=None, force=False):
+    cfg = load_config()
+    h = (host or cfg.get("ollama_host") or "http://127.0.0.1:11434").rstrip("/")
+    now = time.time()
+    if not force and _ollama_cache["host"] == h and now - _ollama_cache["ts"] < 4.0:
+        return _ollama_cache["ok"], _ollama_cache["models"]
+    ok, models = False, []
+    try:
+        with urllib.request.urlopen(f"{h}/api/tags", timeout=0.5) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            models = [m.get("name", "") for m in data.get("models", []) if m.get("name")]
+            ok = True
+    except Exception:
+        pass
+    _ollama_cache.update(ts=now, host=h, ok=ok, models=models)
+    return ok, models
+
+
+def provider_env(cfg, force_provider=None):
+    env = os.environ.copy()
+    prov = force_provider or cfg.get("provider") or "auto"
+    if prov in ("agy", "claude"):
+        env["LABEL_BACKEND"] = prov
+    env["AGY_MODEL"] = str(cfg.get("agy_model") or "gemini-4-hydrogen-low")
+    env["CLAUDE_MODEL"] = str(cfg.get("claude_model") or "sonnet")
+    env["CLAUDE_WORKERS"] = str(cfg.get("workers") or 4)
+    env["OLLAMA_HOST"] = str(cfg.get("ollama_host") or "http://127.0.0.1:11434")
+    env["OLLAMA_MODEL"] = str(cfg.get("ollama_model") or "llava")
+    env["CLIP_MODEL"] = str(cfg.get("clip_model") or "openai/clip-vit-base-patch32")
+    env["PYTHONUTF8"] = "1"
+    return env
+
+
+def resolve_provider(cfg):
+    prov = cfg.get("provider") or "auto"
+    if prov != "auto":
+        return prov
+    ok, models = ollama_status()
+    if ok and models:
+        return "ollama"
+    if has_clip():
+        return "clip"
+    if find_agy():
+        return "agy"
+    if shutil.which("claude"):
+        return "claude"
+    return None
+
+
 def state():
     inv = load(os.path.join(DATA, "inventory.json"), [])
     src = load(os.path.join(DATA, "source.json"), {})
     sources = src.get("sources") or ([src["source"]] if src.get("source") else [])
     claude_files = glob.glob(os.path.join(LABELS, "*.json"))
     faces = load(os.path.join(DATA, "faces.json"), None)
+    cfg = load_config()
     agy_ok = bool(find_agy())
-    claude_ok = bool(shutil.which("claude"))
+    claude_raw_ok = bool(shutil.which("claude"))
+    ollama_ok, ollama_models = ollama_status(cfg.get("ollama_host"))
+    clip_ok = has_clip()
+    active = resolve_provider(cfg)
     return {
         "categories": load(CATEGORIES, []),
         "source": src.get("source"), "sources": sources, "limit": src.get("limit"), "sorted": src.get("sorted"),
@@ -77,9 +188,16 @@ def state():
         },
         "faces_count": len(faces.get("people", [])) if faces else 0,
         "jev_key": has_jev_key(),
+        "config": cfg,
         "agy_cli": agy_ok,
-        "claude_cli": claude_ok or agy_ok,
-        "label_backend": "agy" if agy_ok else ("claude" if claude_ok else None),
+        "claude_raw_cli": claude_raw_ok,
+        "claude_cli": claude_raw_ok or agy_ok,
+        "ollama_cli": bool(find_ollama()),
+        "ollama_ok": ollama_ok,
+        "ollama_models": ollama_models[:12],
+        "clip_ok": clip_ok,
+        "label_backend": active,
+        "can_pick": sys.platform == "darwin" or sys.platform.startswith("win") or bool(shutil.which("zenity")),
         "overrides": len(load(OVERRIDES, {})),
         "job": {k: job[k] for k in ("step", "running", "code", "phase", "phases", "done", "total", "started", "phase_started", "timings")}
                | {"log": job["log"][-40:], "now": time.time()},
@@ -111,11 +229,17 @@ def categories_fingerprint():
     return hashlib.sha1(open(CATEGORIES, "rb").read()).hexdigest()[:12]
 
 
-def stream(cmd):
-    """Run one script, keep its output for the log, and read PROGRESS lines."""
-    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, cwd=ROOT)
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+
+
+def stream(cmd, env=None):
+    """Run one command, keep its output for the log, and read PROGRESS lines."""
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                         encoding="utf-8", errors="replace", cwd=ROOT, env=env)
     for line in p.stdout:
-        line = line.rstrip()
+        line = ANSI_RE.sub("", line).strip()
+        if not line:
+            continue
         m = re.match(r"PROGRESS (\d+) (\d+)", line)
         if m:
             job["done"], job["total"] = int(m.group(1)), int(m.group(2))
@@ -133,27 +257,225 @@ def start_job(step, phases, body):
     threading.Thread(target=body, daemon=True).start()
 
 
-def run_phase(name, cmd):
+def run_phase(name, cmd, env=None, raw_cmd=False):
     job.update(phase=name, done=0, total=0, phase_started=time.time())
-    code = stream([PY, "-u"] + cmd)
+    full = cmd if raw_cmd else ([PY, "-u"] + cmd)
+    code = stream(full, env=env)
     job["timings"][name] = round(time.time() - job["phase_started"], 1)
     return code
+
+
+def label_cmd_for(labeler):
+    if labeler == "jev":
+        return [os.path.join(SCRIPTS, "label_jev.py")]
+    if labeler == "ollama":
+        return [os.path.join(SCRIPTS, "label_local.py"), "--backend", "ollama"]
+    if labeler == "clip":
+        return [os.path.join(SCRIPTS, "label_local.py"), "--backend", "clip"]
+    return [os.path.join(SCRIPTS, "label_claude.py")]
+
+
+def connect_provider(args):
+    """Save AI provider settings, run any needed setup in background, and optionally run analysis."""
+    provider = (args.get("provider") or "").strip().lower()
+    if provider not in ("agy", "claude", "ollama", "clip"):
+        raise ValueError("Choose Antigravity, Claude, Ollama, or Offline CLIP.")
+    run_analysis = bool(args.get("run_analysis", False))
+    force_relabel = bool(args.get("force_relabel", False))
+
+    cfg = save_config({
+        "provider": provider,
+        "agy_model": args.get("agy_model"),
+        "claude_model": args.get("claude_model"),
+        "workers": args.get("workers"),
+        "ollama_host": args.get("ollama_host"),
+        "ollama_model": args.get("ollama_model"),
+        "clip_model": args.get("clip_model"),
+    })
+    env = provider_env(cfg, force_provider=provider)
+    setup_cmd = None
+    setup_raw = False
+
+    if provider == "agy":
+        if not find_agy():
+            raise ValueError("Antigravity CLI (agy) was not found on this computer. Install it first or choose Open Source.")
+    elif provider == "claude":
+        if not shutil.which("claude"):
+            raise ValueError("Claude Code (claude) was not found on this computer. Install it from claude.com/claude-code or choose Open Source.")
+    elif provider == "ollama":
+        ok, models = ollama_status(cfg["ollama_host"], force=True)
+        want = cfg["ollama_model"]
+        have_model = any(m == want or m.startswith(want + ":") for m in models)
+        ollama_bin = find_ollama()
+        need_install_ollama = not ok and not ollama_bin
+        need_start_ollama = not ok
+        need_pull_ollama = not have_model
+
+        if need_install_ollama:
+            if sys.platform.startswith("win"):
+                if not shutil.which("winget"):
+                    # Direct installer fallback runs inside the background thread
+                    setup_cmd = None
+                else:
+                    setup_cmd = [shutil.which("winget"), "install", "--id", "Ollama.Ollama", "-e",
+                                 "--accept-package-agreements", "--accept-source-agreements"]
+                    setup_raw = True
+            elif sys.platform == "darwin":
+                brew = shutil.which("brew")
+                if not brew:
+                    raise ValueError("Homebrew not found. Install Ollama from https://ollama.com/download and try again.")
+                setup_cmd = [brew, "install", "ollama"]
+                setup_raw = True
+            else:
+                setup_cmd = ["sh", "-c", "curl -fsSL https://ollama.com/install.sh | sh"]
+                setup_raw = True
+        elif need_pull_ollama and ollama_bin:
+            setup_cmd = [ollama_bin, "pull", want]
+            setup_raw = True
+    elif provider == "clip":
+        if not has_clip():
+            req = os.path.join(ROOT, "requirements-clip.txt")
+            if not os.path.isfile(req):
+                raise ValueError("requirements-clip.txt is missing.")
+            setup_cmd = [PY, "-m", "pip", "install", "-r", req]
+            setup_raw = True
+
+    has_scan = os.path.exists(os.path.join(DATA, "inventory.json"))
+    do_analyze = run_analysis and has_scan
+    need_ollama_bg = (provider == "ollama") and (need_install_ollama or need_start_ollama or need_pull_ollama)
+    phases = (["setup"] if (setup_cmd or need_ollama_bg) else []) + (["label", "apply"] if do_analyze else [])
+    if not phases:
+        return {"connected": True, "started_job": False, "state": state()}
+
+    src_info = load(os.path.join(DATA, "source.json"), {})
+    dest = src_info.get("sorted") or ""
+
+    def body():
+        def fail(code):
+            job.update(running=False, code=code)
+
+        if provider == "ollama" and need_ollama_bg:
+            job.update(phase="setup", done=0, total=3, phase_started=time.time())
+            t0 = time.time()
+            # Step 1: Install Ollama if missing
+            if need_install_ollama:
+                if setup_cmd:
+                    job["log"].append("Installing Ollama in background…")
+                    if stream(setup_cmd, env=env):
+                        return fail(1)
+                elif sys.platform.startswith("win"):
+                    job["log"].append("Downloading OllamaSetup.exe from ollama.com…")
+                    installer = os.path.join(WORK, "OllamaSetup.exe")
+                    os.makedirs(WORK, exist_ok=True)
+                    try:
+                        urllib.request.urlretrieve("https://ollama.com/download/OllamaSetup.exe", installer)
+                        job["log"].append("Running silent Ollama installer…")
+                        if stream([installer, "/VERYSILENT", "/NORESTART"], env=env):
+                            return fail(1)
+                    except Exception as e:
+                        job["log"].append(f"Failed to install Ollama: {e}")
+                        return fail(1)
+                    finally:
+                        if os.path.exists(installer):
+                            try:
+                                os.remove(installer)
+                            except OSError:
+                                pass
+            job["done"] = 1
+
+            # Step 2: Ensure Ollama server is running
+            ok_now, models_now = ollama_status(cfg["ollama_host"], force=True)
+            ob = find_ollama()
+            if not ok_now:
+                if not ob:
+                    job["log"].append("Ollama executable not found after install. Restart the dashboard or install from https://ollama.com.")
+                    return fail(1)
+                job["log"].append("Starting Ollama server in background…")
+                flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform.startswith("win") else 0
+                subprocess.Popen([ob, "serve"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                 creationflags=flags)
+                ok_now, models_now = wait_for_ollama(cfg["ollama_host"], timeout=25)
+                if not ok_now:
+                    job["log"].append(f"Ollama did not respond at {cfg['ollama_host']} after starting.")
+                    return fail(1)
+            job["done"] = 2
+
+            # Step 3: Pull requested model if missing
+            want = cfg["ollama_model"]
+            if not any(m == want or m.startswith(want + ":") for m in models_now):
+                if not ob:
+                    ob = find_ollama()
+                job["log"].append(f"Pulling Ollama model '{want}' (one-time download)…")
+                if stream([ob, "pull", want], env=env):
+                    return fail(1)
+            job["done"] = 3
+            job["timings"]["setup"] = round(time.time() - t0, 1)
+            _ollama_cache["ts"] = 0.0
+        elif setup_cmd:
+            job["log"].append(f"Setting up {provider}: {' '.join(setup_cmd)}")
+            if run_phase("setup", setup_cmd, env=env, raw_cmd=setup_raw):
+                return fail(1)
+            _ollama_cache["ts"] = 0.0
+
+        if do_analyze:
+            if force_relabel:
+                shutil.rmtree(LABELS, ignore_errors=True)
+                os.makedirs(LABELS, exist_ok=True)
+                save(os.path.join(LABELS, ".categories"), categories_fingerprint())
+            if run_phase("label", label_cmd_for(provider), env=env):
+                total = len(load(os.path.join(DATA, "inventory.json"), []))
+                if not total or len(live_labels()) < 0.95 * total:
+                    return fail(1)
+                job["log"].append("A few files could not be labelled; they go to the catch-all folders.")
+            if run_phase("apply", [os.path.join(SCRIPTS, "apply.py"), dest], env=env):
+                return fail(1)
+        job.update(running=False, code=0, phase="done")
+
+    start_job("connect", phases, body)
+    return {"connected": True, "started_job": True, "state": state()}
+
+
+def open_claude_login():
+    if not shutil.which("claude"):
+        raise ValueError("Claude Code (claude) is not installed on this computer.")
+    if sys.platform.startswith("win"):
+        subprocess.Popen(["cmd", "/c", "start", "Claude Login", "cmd", "/k", "claude"], cwd=ROOT)
+    elif sys.platform == "darwin":
+        subprocess.Popen(["osascript", "-e", 'tell application "Terminal" to do script "claude"'])
+    else:
+        raise ValueError("Open a terminal and run: claude   then type /login")
+    return {"opened": True}
 
 
 def sort_all(args):
     sources = parse_sources(args)
     dest = (args.get("dest") or "").strip()
     limit = int(args.get("limit") or 0)
-    labeler = args.get("labeler") or "claude"
+    cfg = load_config()
+    raw_labeler = (args.get("labeler") or "").strip().lower()
+    if raw_labeler in ("", "auto"):
+        labeler = resolve_provider(cfg) or "agy"
+    elif raw_labeler == "claude" and cfg.get("provider") in ("agy", "claude", "ollama", "clip"):
+        labeler = cfg["provider"]
+    else:
+        labeler = raw_labeler
     if not sources:
         raise ValueError("Choose at least one folder with your photos first.")
     missing = [s for s in sources if not os.path.isdir(s)]
     if missing:
         raise ValueError(f"Folder not found: {missing[0]}")
-    if labeler == "claude" and not (find_agy() or shutil.which("claude")):
-        raise ValueError("Neither Antigravity CLI (`agy`) nor Claude Code (`claude`) is installed. Install one, or use Jev under Advanced.")
-    if labeler == "jev" and not has_jev_key():
+    if labeler == "ollama":
+        ok, models = ollama_status(cfg.get("ollama_host"))
+        if not ok or not models:
+            raise ValueError("Ollama isn't ready yet. Click Connect AI in the top bar to set it up.")
+    elif labeler == "clip":
+        if not has_clip():
+            raise ValueError("Offline CLIP isn't installed yet. Click Connect AI in the top bar to install it.")
+    elif labeler in ("agy", "claude") and not (find_agy() if labeler == "agy" else (shutil.which("claude") or find_agy())):
+        raise ValueError("Connect Antigravity, Claude, or Open Source using the Connect AI button first.")
+    elif labeler == "jev" and not has_jev_key():
         raise ValueError("Add JEV_KEY=your-key to a .env file in this folder to use Jev.")
+    env = provider_env(cfg, force_provider=labeler if labeler in ("agy", "claude", "ollama", "clip") else None)
     src = load(os.path.join(DATA, "source.json"), {})
     prev_sources = [os.path.abspath(s) for s in (src.get("sources") or ([src["source"]] if src.get("source") else []))]
     have = os.path.exists(os.path.join(DATA, "inventory.json"))
@@ -165,9 +487,9 @@ def sort_all(args):
             job.update(running=False, code=code)
         if need_scan:
             clear_library()
-            if run_phase("scan", [os.path.join(SCRIPTS, "scan.py")] + sources + (["--limit", str(limit)] if limit else [])):
+            if run_phase("scan", [os.path.join(SCRIPTS, "scan.py")] + sources + (["--limit", str(limit)] if limit else []), env=env):
                 return fail(1)
-        if run_phase("dupes", [os.path.join(SCRIPTS, "dupes.py")]):
+        if run_phase("dupes", [os.path.join(SCRIPTS, "dupes.py")], env=env):
             return fail(1)
         marker = os.path.join(LABELS, ".categories")
         if load(marker) != categories_fingerprint():  # folders changed since the last labels
@@ -176,13 +498,12 @@ def sort_all(args):
                 os.remove(JEV_OUT)
         os.makedirs(LABELS, exist_ok=True)
         save(marker, categories_fingerprint())
-        script = "label_jev.py" if labeler == "jev" else "label_claude.py"
-        if run_phase("label", [os.path.join(SCRIPTS, script)]):
+        if run_phase("label", label_cmd_for(labeler), env=env):
             total = len(load(os.path.join(DATA, "inventory.json"), []))
             if not total or len(live_labels()) < 0.95 * total:
                 return fail(1)
             job["log"].append(f"A few files could not be labelled; they go to the catch-all folders.")
-        if run_phase("apply", [os.path.join(SCRIPTS, "apply.py"), dest]):
+        if run_phase("apply", [os.path.join(SCRIPTS, "apply.py"), dest], env=env):
             return fail(1)
         job.update(running=False, code=0, phase="done")
     start_job("sort", phases, body)
@@ -190,10 +511,15 @@ def sort_all(args):
 
 def run_single(step, args):
     scan_sources = parse_sources(args)
+    cfg = load_config()
+    env = provider_env(cfg)
     cmds = {
         "scan": ["scan.py"] + scan_sources + (["--limit", str(args["limit"])] if args.get("limit") else []),
         "dupes": ["dupes.py"], "estimate": ["label_jev.py", "--estimate"], "jev": ["label_jev.py"],
-        "claude": ["label_claude.py"], "apply": ["apply.py", args.get("dest", "")],
+        "claude": ["label_claude.py"],
+        "ollama": ["label_local.py", "--backend", "ollama"],
+        "clip": ["label_local.py", "--backend", "clip"],
+        "apply": ["apply.py", args.get("dest", "")],
         "faces": ["faces.py"] + (["--threshold", str(args["threshold"])] if args.get("threshold") else [])
                               + (["--min-photos", str(args["min_photos"])] if args.get("min_photos") else []),
     }
@@ -203,7 +529,7 @@ def run_single(step, args):
     def body():
         if step == "scan":
             clear_library()
-        code = run_phase(step, [os.path.join(SCRIPTS, cmds[step][0])] + cmds[step][1:])
+        code = run_phase(step, [os.path.join(SCRIPTS, cmds[step][0])] + cmds[step][1:], env=env)
         job.update(running=False, code=code, phase="done" if code == 0 else step)
     start_job(step, [step], body)
 
@@ -318,6 +644,235 @@ def rename_person(old_label, new_label):
             w.writerows(rows)
 
 
+def _resolve_inside(root, rel_path):
+    """Return absolute path strictly inside root (blocks path traversal and root itself)."""
+    root_abs = os.path.abspath(root)
+    rel = (rel_path or "").replace("/", os.sep).lstrip(os.sep)
+    target = os.path.abspath(os.path.join(root_abs, rel))
+    if target == root_abs or os.path.commonpath([root_abs, target]) != root_abs:
+        raise ValueError("Invalid path: can only delete inside the sorted output folder.")
+    return target
+
+
+def _safe_remove_file(path):
+    if os.path.isfile(path):
+        size = os.path.getsize(path)
+        os.remove(path)
+        return 1, size
+    return 0, 0
+
+
+def _rewrite_csv(path, keep_fn):
+    import csv as _csv
+    if not os.path.isfile(path):
+        return
+    with open(path, encoding="utf-8") as f:
+        reader = _csv.DictReader(f)
+        fields = reader.fieldnames
+        rows = [r for r in reader if keep_fn(r)]
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        w = _csv.DictWriter(f, fieldnames=fields)
+        w.writeheader()
+        w.writerows(rows)
+
+
+def _prune_empty_dirs(root, target_dir):
+    root_abs = os.path.abspath(root)
+    cur = os.path.abspath(target_dir)
+    while cur != root_abs and os.path.commonpath([root_abs, cur]) == root_abs:
+        if os.path.isdir(cur) and not os.listdir(cur):
+            os.rmdir(cur)
+            cur = os.path.dirname(cur)
+        else:
+            break
+
+
+def delete_sorted(args):
+    """Delete ONLY copied files/folders inside the sorted output folder. Originals are NEVER touched."""
+    src_info = load(os.path.join(DATA, "source.json"), {})
+    sorted_root = src_info.get("sorted")
+    if not sorted_root or not os.path.isdir(sorted_root):
+        raise ValueError("No sorted output folder found.")
+
+    # Extra guard: make sure sorted_root is never one of the user's source folders
+    src_dirs = src_info.get("sources") or ([src_info["source"]] if src_info.get("source") else [])
+    for sd in src_dirs:
+        if os.path.abspath(sorted_root) == os.path.abspath(sd):
+            raise ValueError("Refusing to delete: output folder matches an original source folder.")
+
+    mode = args.get("mode")
+    deleted_files, freed_bytes = 0, 0
+    sorted_csv = os.path.join(sorted_root, "sorted.csv")
+    dupes_csv = os.path.join(sorted_root, "duplicates.csv")
+    labels_path = os.path.join(DATA, "labels.json")
+    dupes_path = os.path.join(DATA, "dupes.json")
+    inv_path = os.path.join(DATA, "inventory.json")
+    faces_path = os.path.join(DATA, "faces.json")
+
+    if mode == "photo":
+        pid = int(args["id"])
+        kind = args.get("kind") or "category"
+        folder = args.get("folder") or ""
+        inv = load(inv_path, [])
+        rec = next((r for r in inv if r["id"] == pid), None)
+        if not rec:
+            raise ValueError("Photo not found in library.")
+
+        if kind == "person":
+            meta = load(faces_path)
+            if not meta:
+                raise ValueError("No face groups found.")
+            dest = meta.get("dest") or os.path.join(sorted_root, "By Person")
+            person_dir = _resolve_inside(sorted_root, os.path.join(os.path.relpath(dest, sorted_root), folder))
+            target = _resolve_inside(sorted_root, os.path.join(os.path.relpath(person_dir, sorted_root), rec["name"]))
+            cnt, b = _safe_remove_file(target)
+            deleted_files += cnt
+            freed_bytes += b
+            _prune_empty_dirs(sorted_root, person_dir)
+            if folder == "_Other faces":
+                meta["other_photo_ids"] = [i for i in meta.get("other_photo_ids", []) if i != pid]
+            elif folder == "_No face detected":
+                meta["no_face_ids"] = [i for i in meta.get("no_face_ids", []) if i != pid]
+            else:
+                for p in meta.get("people", []):
+                    if p["label"] == folder:
+                        p["photo_ids"] = [i for i in p.get("photo_ids", []) if i != pid]
+                        p["photo_count"] = len(p["photo_ids"])
+            save(faces_path, meta)
+            _rewrite_csv(os.path.join(dest, "faces.csv"),
+                         lambda r: not (r["file"] == rec["name"] and folder in [x.strip() for x in r["folders"].split(";")]))
+            return {"deleted_files": deleted_files, "freed_bytes": freed_bytes, "state": state()}
+
+        # Category or Duplicates copy inside sorted_root
+        rel_dir = "_Review/duplicates" if kind == "dupes" else folder
+        folder_abs = _resolve_inside(sorted_root, rel_dir)
+        # Match exact copied path via sorted.csv first (handles renamed __id collisions)
+        import csv as _csv
+        matched_rels = []
+        if os.path.isfile(sorted_csv):
+            with open(sorted_csv, encoding="utf-8") as f:
+                for row in _csv.DictReader(f):
+                    if os.path.normcase(os.path.abspath(row["original_path"])) == os.path.normcase(os.path.abspath(rec["path"])):
+                        matched_rels.append(row["file"])
+        if matched_rels:
+            for rel in matched_rels:
+                target = _resolve_inside(sorted_root, rel)
+                cnt, b = _safe_remove_file(target)
+                deleted_files += cnt
+                freed_bytes += b
+                _prune_empty_dirs(sorted_root, os.path.dirname(target))
+        else:
+            target = _resolve_inside(sorted_root, os.path.join(rel_dir, rec["name"]))
+            cnt, b = _safe_remove_file(target)
+            deleted_files += cnt
+            freed_bytes += b
+            _prune_empty_dirs(sorted_root, folder_abs)
+
+        orig_norm = os.path.normcase(os.path.abspath(rec["path"]))
+        _rewrite_csv(sorted_csv, lambda r: os.path.normcase(os.path.abspath(r["original_path"])) != orig_norm)
+        _rewrite_csv(dupes_csv, lambda r: os.path.normcase(os.path.abspath(r["duplicate_path"])) != orig_norm)
+
+        dupes = load(dupes_path, [])
+        new_dupes = []
+        for g in dupes:
+            rem = [i for i in g["dupes"] if i != pid]
+            if rem:
+                g["dupes"] = rem
+                new_dupes.append(g)
+        save(dupes_path, new_dupes)
+
+        labels = load(labels_path, {})
+        labels.pop(str(pid), None)
+        save(labels_path, labels)
+        save(inv_path, [r for r in inv if r["id"] != pid])
+        return {"deleted_files": deleted_files, "freed_bytes": freed_bytes, "state": state()}
+
+    if mode == "folder":
+        kind = args.get("kind") or "category"
+        folder = args.get("folder") or ""
+        if not folder:
+            raise ValueError("Missing folder name.")
+
+        if kind == "person":
+            meta = load(faces_path)
+            if not meta:
+                raise ValueError("No face groups found.")
+            dest = meta.get("dest") or os.path.join(sorted_root, "By Person")
+            rel = os.path.join(os.path.relpath(dest, sorted_root), folder)
+            target_dir = _resolve_inside(sorted_root, rel)
+            if os.path.isdir(target_dir):
+                for dp, _, fs in os.walk(target_dir):
+                    for fn in fs:
+                        deleted_files += 1
+                        try:
+                            freed_bytes += os.path.getsize(os.path.join(dp, fn))
+                        except OSError:
+                            pass
+                shutil.rmtree(target_dir)
+            if folder == "_Other faces":
+                meta["other_photo_ids"] = []
+            elif folder == "_No face detected":
+                meta["no_face_ids"] = []
+            else:
+                meta["people"] = [p for p in meta.get("people", []) if p["label"] != folder]
+            save(faces_path, meta)
+            _rewrite_csv(os.path.join(dest, "faces.csv"),
+                         lambda r: folder not in [x.strip() for x in r["folders"].split(";")])
+            return {"deleted_files": deleted_files, "freed_bytes": freed_bytes, "state": state()}
+
+        rel_dir = "_Review/duplicates" if kind == "dupes" else folder
+        target_dir = _resolve_inside(sorted_root, rel_dir)
+        removed_ids = set()
+        if kind == "dupes":
+            dupes = load(dupes_path, [])
+            removed_ids = {d for g in dupes for d in g["dupes"]}
+            save(dupes_path, [])
+            _rewrite_csv(dupes_csv, lambda r: False)
+        else:
+            cats = load(CATEGORIES, [])
+            cat_key = args.get("key")
+            if cat_key:
+                labels = load(labels_path, {})
+                dupes = load(dupes_path, [])
+                dupe_ids = {d for g in dupes for d in g["dupes"]}
+                removed_ids = {int(k) for k, v in labels.items() if v == cat_key and int(k) not in dupe_ids}
+
+        if os.path.isdir(target_dir):
+            for dp, _, fs in os.walk(target_dir):
+                for fn in fs:
+                    deleted_files += 1
+                    try:
+                        freed_bytes += os.path.getsize(os.path.join(dp, fn))
+                    except OSError:
+                        pass
+            shutil.rmtree(target_dir)
+            _prune_empty_dirs(sorted_root, os.path.dirname(target_dir))
+
+        norm_rel = os.path.normcase(rel_dir.replace("/", os.sep))
+        _rewrite_csv(sorted_csv, lambda r: os.path.normcase(r["folder"].replace("/", os.sep)) != norm_rel)
+
+        if removed_ids:
+            inv = load(inv_path, [])
+            save(inv_path, [r for r in inv if r["id"] not in removed_ids])
+            labels = load(labels_path, {})
+            for rid in removed_ids:
+                labels.pop(str(rid), None)
+            save(labels_path, labels)
+            if kind != "dupes":
+                dupes = load(dupes_path, [])
+                new_dupes = []
+                for g in dupes:
+                    rem = [i for i in g["dupes"] if i not in removed_ids]
+                    if rem and g["keep"] not in removed_ids:
+                        g["dupes"] = rem
+                        new_dupes.append(g)
+                save(dupes_path, new_dupes)
+
+        return {"deleted_files": deleted_files, "freed_bytes": freed_bytes, "state": state()}
+
+    raise ValueError("Unknown delete mode.")
+
+
 def open_path(path, reveal=False):
     if sys.platform == "darwin":
         subprocess.run(["open", "-R", path] if reveal else ["open", path])
@@ -328,15 +883,32 @@ def open_path(path, reveal=False):
 
 
 def pick_folder(prompt):
-    """Native macOS folder picker, shown in front of the browser."""
-    if sys.platform != "darwin":
-        return None
-    prompt = prompt.replace('"', "'")[:120]
-    script = ('tell application (path to frontmost application as text)\n'
-              f'  POSIX path of (choose folder with prompt "{prompt}")\n'
-              'end tell')
-    r = subprocess.run(["osascript", "-e", script], capture_output=True, text=True)
-    return r.stdout.strip().rstrip("/") or None
+    """Native folder picker on macOS, Windows, and Linux (zenity), shown in front of the browser."""
+    prompt = (prompt or "Choose a photo folder").replace('"', "'").replace("`", "'")[:120]
+    if sys.platform == "darwin":
+        script = ('tell application (path to frontmost application as text)\n'
+                  f'  POSIX path of (choose folder with prompt "{prompt}")\n'
+                  'end tell')
+        r = subprocess.run(["osascript", "-e", script], capture_output=True, text=True)
+        return r.stdout.strip().rstrip("/") or None
+    if sys.platform.startswith("win"):
+        ps = (
+            "Add-Type -AssemblyName System.Windows.Forms; "
+            "$f = New-Object System.Windows.Forms.Form; $f.TopMost = $true; $f.StartPosition = 'CenterScreen'; "
+            "$f.Width = 0; $f.Height = 0; $f.ShowInTaskbar = $false; "
+            "$d = New-Object System.Windows.Forms.FolderBrowserDialog; "
+            f"$d.Description = '{prompt}'; $d.ShowNewFolderButton = $true; "
+            "if ($d.ShowDialog($f) -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::WriteLine($d.SelectedPath) }; "
+            "$f.Dispose()"
+        )
+        r = subprocess.run(["powershell", "-NoProfile", "-STA", "-Command", ps],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace")
+        return r.stdout.strip().rstrip("\\/") or None
+    if shutil.which("zenity"):
+        r = subprocess.run(["zenity", "--file-selection", "--directory", f"--title={prompt}"],
+                           capture_output=True, text=True)
+        return r.stdout.strip().rstrip("/") or None
+    return None
 
 
 class H(SimpleHTTPRequestHandler):
@@ -456,6 +1028,12 @@ class H(SimpleHTTPRequestHandler):
                 save(os.path.join(DATA, "labels.json"), labels)
             elif p == "/api/rename-person":
                 rename_person(body.get("old_label"), body.get("new_label"))
+            elif p == "/api/connect":
+                return self.send_json(connect_provider(body))
+            elif p == "/api/claude-login":
+                return self.send_json(open_claude_login())
+            elif p == "/api/delete":
+                return self.send_json(delete_sorted(body))
             elif p == "/api/open":
                 src = load(os.path.join(DATA, "source.json"), {})
                 if body.get("id") is not None:

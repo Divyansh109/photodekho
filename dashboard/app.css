@@ -103,6 +103,16 @@ input, textarea, select { font: 13px var(--font); }
 .multi-acts small { color: var(--faint); font-size: 11.5px; }
 .src-list { display: flex; flex-direction: column; gap: 4px; margin-top: 4px; }
 .src-list .picked { font-size: 12px; }
+.src-queue { display: flex; flex-direction: column; gap: 5px; margin: 12px 0 0 36px; }
+.src-item { display: flex; align-items: center; gap: 8px; padding: 6px 8px 6px 10px; border-radius: 9px; border: 1px solid var(--border); background: var(--paper); min-width: 0; }
+.src-item span.path { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; color: var(--ink); }
+.src-item .rm { width: 22px; height: 22px; border: 0; border-radius: 50%; background: none; color: var(--faint); display: grid; place-items: center; flex: none; }
+.src-item .rm:hover { background: var(--hover); color: var(--ink); }
+.src-item .rm svg { width: 12px; height: 12px; }
+.src-add-row { display: flex; gap: 6px; margin: 10px 0 0 36px; flex-wrap: wrap; align-items: center; }
+.src-add-row .field { flex: 1 1 180px; }
+.src-summary { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 12px 0 0 36px; flex-wrap: wrap; }
+.src-summary .meta { margin: 0; }
 .field { width: 100%; height: 34px; padding: 0 12px; border-radius: 9px; border: 1px solid var(--chip-border); background: var(--paper); color: var(--ink); min-width: 0; }
 .picked { display: flex; align-items: center; gap: 7px; min-width: 0; color: var(--ink); font-size: 13px; font-weight: 500; }
 .picked span:last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -167,6 +177,19 @@ input, textarea, select { font: 13px var(--font); }
 .browse img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; display: block; transition: transform var(--dur-3) var(--ease); }
 .browse button:hover img { transform: scale(1.04); }
 .browse .vid { position: absolute; left: 6px; bottom: 6px; padding: 1px 6px; border-radius: 999px; background: #000a; color: #fff; font-size: 10.5px; }
+.browse .tile { position: relative; }
+.browse .tile .del-tile { position: absolute; top: 5px; right: 5px; width: 24px; height: 24px; border: 0; border-radius: 50%; background: #000b; color: #fff; display: grid; place-items: center; opacity: 0; transition: opacity var(--dur-1), background var(--dur-1); cursor: pointer; z-index: 2; padding: 0; }
+.browse .tile .del-tile::before { display: none; }
+.browse .tile:hover .del-tile, .browse .tile .del-tile:focus-visible { opacity: 1; }
+.browse .tile .del-tile:hover { background: var(--brand-solid, #c2412f); }
+.browse .tile .del-tile svg { width: 12px; height: 12px; }
+.mx-btn.danger { color: var(--brand, #c2412f); border-color: color-mix(in srgb, var(--brand, #c2412f) 35%, transparent); }
+.mx-btn.danger:hover { background: var(--brand-tint); border-color: var(--brand, #c2412f); }
+.mx-btn.danger-solid { background: var(--brand-solid, #c2412f); color: #fff; border-color: transparent; }
+.card-del { width: 22px; height: 22px; border: 0; border-radius: 50%; background: none; color: var(--faint); display: grid; place-items: center; flex: none; padding: 0; margin-left: 2px; opacity: .7; transition: opacity var(--dur-1), background var(--dur-1), color var(--dur-1); }
+.card-del:hover { opacity: 1; background: var(--brand-tint); color: var(--brand, #c2412f); }
+.card-del svg { width: 12px; height: 12px; }
+[data-mode="setup"] .card-del { display: none; }
 .browse .more { grid-column: 1 / -1; background: none; padding: 12px; }
 .browse .more::before { display: none; }
 
@@ -225,6 +248,29 @@ input, textarea, select { font: 13px var(--font); }
 .people-empty p { margin: 0; color: var(--ink-3); max-width: 48ch; line-height: 1.5; }
 .people-progress { width: min(420px, 100%); }
 .guide-img { max-width: 100%; height: auto; border-radius: var(--r); display: block; margin: 0 auto; }
+
+/* connect AI modal */
+.connect-btn { display: inline-flex; align-items: center; gap: 7px; }
+.conn-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--faint); flex: none; }
+.conn-dot.ok { background: var(--green); }
+.conn-dot.warn { background: var(--accent); }
+.conn-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; padding: 14px 22px 0; }
+.conn-card { text-align: left; padding: 12px; border-radius: var(--r-lg); border: 1px solid var(--border); background: var(--paper); color: var(--ink); display: flex; flex-direction: column; gap: 4px; cursor: pointer; transition: border-color var(--dur-2), background var(--dur-2); }
+.conn-card:hover { border-color: var(--chip-border); }
+.conn-card.on { border-color: var(--accent); background: var(--accent-tint); }
+.conn-card b { font-size: 13.5px; display: flex; align-items: center; gap: 6px; }
+.conn-card small { color: var(--ink-3); font-size: 11.5px; line-height: 1.4; }
+.conn-card .conn-status { margin-top: 4px; font-size: 11px; font-weight: 600; color: var(--faint); }
+.conn-card .conn-status.ok { color: var(--green); }
+.conn-form { padding: 14px 22px; display: flex; flex-direction: column; gap: 10px; }
+.conn-form label.row-lbl { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--ink-3); }
+.conn-form .two { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.conn-form .field, .conn-form select.field { width: 100%; height: 36px; padding: 0 10px; border-radius: 9px; border: 1px solid var(--chip-border); background: var(--paper); color: var(--ink); }
+.conn-checks { display: flex; flex-direction: column; gap: 6px; margin-top: 2px; }
+.conn-checks label { display: inline-flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--ink-2); cursor: pointer; }
+.conn-log { margin: 0 22px 12px; max-height: 150px; overflow: auto; padding: 10px 12px; border-radius: 9px; background: var(--paper); border: 1px solid var(--hair); font: 11px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--ink-3); white-space: pre-wrap; }
+.conn-subtabs { display: inline-flex; gap: 6px; }
+@media (max-width: 720px) { .conn-grid, .conn-form .two { grid-template-columns: 1fr; } }
 
 @media (max-width: 900px) {
   body { overflow: auto; }
