@@ -63,7 +63,8 @@ $("theme").onclick = () => setTheme(document.documentElement.dataset.theme === "
 let S = {};                                 // server state
 let mode = "loading";                       // setup | running | done
 let viewMode = "folders";                   // folders | people
-let cats = [], catBy = {}, items = [], byId = {}, dupeIds = new Set(), labels = {}, facesData = null;
+let cats = [], catBy = {}, items = [], byId = {}, dupeIds = new Set(), dupeInfo = {}, labels = {}, facesData = null;
+let dupeCompare = false;
 const labelerName = () => {
   const active = S.label_backend || pick.labeler;
   if (active === "ollama") return "Ollama";
@@ -94,7 +95,14 @@ function setCats(c) {
 }
 async function loadLibrary(withLabels) {
   const [inv, lab, dupes, src, faces] = await Promise.all(["inventory.json", "labels.json", "dupes.json", "source.json", "faces.json"].map(getJSON));
-  dupeIds = new Set((dupes || []).flatMap(g => g.dupes));
+  dupeIds = new Set();
+  dupeInfo = {};
+  for (const g of (dupes || [])) {
+    for (const did of (g.dupes || [])) {
+      dupeIds.add(did);
+      dupeInfo[did] = { keepId: g.keep, type: g.type || "exact" };
+    }
+  }
   labels = withLabels && lab ? lab : {};
   facesData = faces || null;
   items = (inv || []).map(r => ({ ...r, cat: labels[r.id], dupe: dupeIds.has(r.id),
@@ -320,7 +328,7 @@ function replay() {
 /* ---------- KPIs and the frame loop ---------- */
 const ease = x => x < .5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2;
 function updateStats() {
-  const scanning = mode === "running" && S.job && S.job.phase === "scan";
+  const scanning = mode === "running" && S.job && (S.job.phase === "scan" || S.job.phase === "gphotos_stream");
   $("k-checked").textContent = fmt(scanning ? S.job.done : Math.max(released, mode === "running" ? S.files || 0 : 0));
   $("k-photos").textContent = fmt(stats.photos);
   $("k-videos").textContent = fmt(stats.videos);
@@ -375,6 +383,9 @@ function confetti() {
 function phaseEstimates(files, bytes, scan = true) {
   const batches = Math.ceil(Math.ceil(files / 30) / 3);
   return {
+    gphotos_auth: 10,
+    gphotos_pick: 15,
+    gphotos_stream: 4 + files * 0.25,
     scan: scan ? 4 + files * 0.025 + bytes / 1e9 * 9 : 0,
     dupes: 2 + Math.pow(files / 1000, 2) * 4,
     label: 12 + files * 0.012 + Math.ceil(batches / 4) * 14,
@@ -382,6 +393,9 @@ function phaseEstimates(files, bytes, scan = true) {
   };
 }
 const NAMES = {
+  gphotos_auth: "Signing in to Google Photos",
+  gphotos_pick: "Waiting for Google Photos selection",
+  gphotos_stream: "Streaming & scanning Google Photos",
   scan: "Looking at every file",
   dupes: "Finding duplicates",
   get label() { return `${labelerName()} is sorting your photos`; },
@@ -469,6 +483,10 @@ function setupCard() {
         onclick: () => pickFolder("source"),
       }, icon("plus"), pick.sources.length ? "Add folder" : "Browse folder"));
     }
+    btnRow.append(el("button", {
+      class: "mx-btn small gp-btn",
+      onclick: () => openGooglePhotosModal(),
+    }, icon("images"), S.gphotos?.connected ? "Google Photos ●" : "Google Photos"));
     btnRow.append(input, el("button", { class: "mx-btn small", onclick: addTyped }, "Add"));
     box.append(btnRow);
 
@@ -692,8 +710,8 @@ async function pollRun() {
   const j = S.job;
   if (!runInfo.files) runInfo = { files: S.files || 0, bytes: S.bytes || 0 };
   setPill("busy", NAMES[j.phase] || "Working");
-  // after the scan, swap the preview sphere for the real library
-  if (!libraryLoaded && j.phase && j.phase !== "scan") {
+  // after the scan (or Google Photos auth/pick/stream), swap the preview sphere for the real library
+  if (!libraryLoaded && j.phase && !["scan", "gphotos_auth", "gphotos_pick", "gphotos_stream"].includes(j.phase)) {
     libraryLoaded = true;
     await loadLibrary(false);
     runInfo = { files: items.length, bytes: items.reduce((s, r) => s + r.bytes, 0) };
@@ -730,7 +748,7 @@ function runCard() {
   const steps = (j.phases || []).map(p => {
     const idx = j.phases.indexOf(p), cur = j.phases.indexOf(j.phase);
     const state = j.phase === "done" || idx < cur ? "ok" : p === j.phase ? (failed ? "bad" : "now") : "";
-    return el("li", { class: state }, state === "ok" ? icon("check") : el("i", {}), { scan: "Scan", dupes: "Duplicates", label: "Label", apply: "Folders" }[p]);
+    return el("li", { class: state }, state === "ok" ? icon("check") : el("i", {}), { gphotos_auth: "Sign in", gphotos_pick: "Pick", gphotos_stream: "Stream", scan: "Scan", dupes: "Duplicates", label: "Label", apply: "Folders" }[p]);
   });
   const pct = j.total ? Math.round(j.done / j.total * 100) : 0;
   return el("div", { class: "run" },
@@ -861,7 +879,25 @@ async function confirmAndDeletePhoto(it, kind, folderName, list, afterFn) {
   } catch (e) { return false; }
 }
 
-function openFolder(c) {
+async function confirmAndDeletePhotos(ids, kind, folderName, afterFn) {
+  const list = ids.map(id => byId[id]).filter(Boolean);
+  if (!list.length) return false;
+  const totalBytes = list.reduce((s, r) => s + (r.bytes || 0), 0);
+  const label = kind === "dupes" ? "duplicate copies" : (kind === "person" ? `copies from By Person/${folderName}` : `sorted copies from ${folderName}`);
+  if (!await confirmDelete(`Delete ${fmt(list.length)} selected ${list.length === 1 ? "photo" : "photos"}?`,
+    `Remove ${fmt(list.length)} ${label} (${size(totalBytes)})?`, `Delete ${fmt(list.length)} selected`)) return false;
+  try {
+    const res = await api("/api/delete", { mode: "photos", ids: list.map(r => r.id), kind, folder: folderName });
+    S = res.state || S;
+    await loadLibrary(true);
+    fillStatic(); showDone(false); setHeader();
+    toast(`Deleted ${fmt(res.deleted_files)} copied ${res.deleted_files === 1 ? "file" : "files"} (${size(res.freed_bytes)} freed). Originals untouched.`);
+    if (afterFn) afterFn();
+    return true;
+  } catch (e) { return false; }
+}
+
+function openFolder(c, selState = null) {
   if (c.key === "face-recognition" && facesData && facesData.people && facesData.people.length) {
     viewMode = "people";
     applyView();
@@ -870,37 +906,128 @@ function openFolder(c) {
   const isDupes = c.key === "_dupes";
   const folderName = isDupes ? "_Review/duplicates" : c.label.replace(/&/g, "and").replace(/\//g, "-");
   const all = items.filter(i => isDupes ? i.dupe : !i.dupe && i.cat === c.key);
-  const grid = el("div", { class: "browse" });
-  let shown = 0;
-  const more = () => {
-    grid.querySelector(".more")?.remove();
-    const from = shown;
-    all.slice(from, from + 120).forEach((it, k) => {
-      const tile = el("div", { class: "tile" },
-        el("button", { onclick: () => lightbox(all, from + k, { kind: isDupes ? "dupes" : "category", folder: folderName, reopenFolder: () => openFolder(c) }), "aria-label": it.name },
-          el("img", { src: it.src, alt: "", loading: "lazy" }),
-          it.kind === "video" ? el("span", { class: "vid" }, "▶ " + (it.duration ? Math.round(it.duration) + "s" : "video")) : null),
-        !DEMO && S.sorted ? el("button", {
-          class: "del-tile",
-          title: `Delete copy of ${it.name}`,
-          "aria-label": `Delete copy of ${it.name}`,
-          onclick: e => { e.stopPropagation(); confirmAndDeletePhoto(it, isDupes ? "dupes" : "category", folderName, all, () => openFolder(c)); },
-        }, icon("trash")) : null);
-      grid.append(tile);
+  const sel = selState || { on: false, ids: new Set() };
+  const toggleId = id => { if (sel.ids.has(id)) sel.ids.delete(id); else sel.ids.add(id); openFolder(c, sel); };
+  const rerender = () => openFolder(c, sel);
+
+  let bodyNode;
+  if (isDupes && dupeCompare && all.length) {
+    const listEl = el("div", { class: "dup-list" });
+    all.forEach((it, k) => {
+      const info = dupeInfo[it.id] || {};
+      const kept = byId[info.keepId];
+      const dType = info.type || "exact";
+      const keptFolder = kept && catBy[kept.cat] ? catBy[kept.cat].label : "Kept";
+      const picked = sel.ids.has(it.id);
+      const side = (obj, role) => {
+        if (!obj) return el("div", { class: "dup-side" }, el("span", { class: "mx-sub" }, "Kept copy not in library"));
+        const isKeep = role === "keep";
+        return el("div", { class: "dup-side" },
+          !isKeep && sel.on ? el("input", {
+            type: "checkbox",
+            class: "dup-sel-cb",
+            checked: picked,
+            "aria-label": `Select duplicate #${obj.id} ${obj.name}`,
+            onchange: () => toggleId(obj.id),
+          }) : null,
+          el("button", {
+            class: "dup-thumb",
+            onclick: () => !isKeep && sel.on ? toggleId(obj.id) : lightbox(all, k, { kind: "dupes", folder: folderName, compare: true, reopenFolder: rerender }),
+            title: `View #${obj.id} ${obj.name}`,
+          }, el("img", { src: obj.src, alt: obj.name, loading: "lazy" })),
+          el("div", { class: "dup-meta" },
+            el("div", { class: "dup-title" },
+              el("span", { class: "dup-badge " + (isKeep ? "keep" : dType) }, isKeep ? "Original kept" : `Duplicate · ${dType}`),
+              el("span", {}, `#${obj.id}`)),
+            el("div", { class: "dup-file", title: obj.name }, `${obj.name} · ${size(obj.bytes)}${obj.w && obj.h ? ` · ${obj.w}×${obj.h}` : ""}`),
+            el("div", { class: "dup-path", title: obj.path }, isKeep ? `Folder: ${keptFolder} — ${obj.path}` : obj.path),
+            el("div", { class: "dup-acts" },
+              !DEMO ? el("button", { class: "mx-btn small", onclick: () => api("/api/open", { id: obj.id }) }, icon("reveal"), "Open location") : null,
+              !isKeep && !DEMO && S.sorted && !sel.on ? el("button", {
+                class: "mx-btn small danger",
+                onclick: () => confirmAndDeletePhoto(obj, "dupes", folderName, all, rerender),
+              }, icon("trash"), "Delete duplicate") : null)));
+      };
+      listEl.append(el("div", { class: "dup-row" + (picked ? " is-picked" : "") }, side(kept, "keep"), side(it, "dupe")));
     });
-    paintIcons(grid);
-    shown += 120;
-    if (shown < all.length) grid.append(el("button", { class: "mx-btn more", onclick: more }, `Show ${fmt(Math.min(120, all.length - shown))} more`));
-  };
-  more();
+    paintIcons(listEl);
+    bodyNode = listEl;
+  } else {
+    const grid = el("div", { class: "browse" });
+    let shown = 0;
+    const more = () => {
+      grid.querySelector(".more")?.remove();
+      const from = shown;
+      all.slice(from, from + 120).forEach((it, k) => {
+        const info = isDupes ? dupeInfo[it.id] : null;
+        const picked = sel.ids.has(it.id);
+        const tile = el("div", { class: "tile" + (picked ? " is-picked" : "") },
+          el("button", { onclick: () => sel.on ? toggleId(it.id) : lightbox(all, from + k, { kind: isDupes ? "dupes" : "category", folder: folderName, compare: isDupes && dupeCompare, reopenFolder: rerender }), "aria-label": it.name },
+            el("img", { src: it.src, alt: "", loading: "lazy" }),
+            info ? el("span", { class: "tile-tag" }, `#${it.id} · ${info.type}`) : null,
+            it.kind === "video" ? el("span", { class: "vid" }, "▶ " + (it.duration ? Math.round(it.duration) + "s" : "video")) : null),
+          sel.on ? el("button", {
+            class: "sel-check" + (picked ? " on" : ""),
+            "aria-label": `${picked ? "Deselect" : "Select"} ${it.name}`,
+            onclick: e => { e.stopPropagation(); toggleId(it.id); },
+          }, picked ? "✓" : "") : (!DEMO && S.sorted ? el("button", {
+            class: "del-tile",
+            title: `Delete ${isDupes ? "duplicate " : ""}copy of ${it.name}`,
+            "aria-label": `Delete copy of ${it.name}`,
+            onclick: e => { e.stopPropagation(); confirmAndDeletePhoto(it, isDupes ? "dupes" : "category", folderName, all, rerender); },
+          }, icon("trash")) : null));
+        grid.append(tile);
+      });
+      paintIcons(grid);
+      shown += 120;
+      if (shown < all.length) grid.append(el("button", { class: "mx-btn more", onclick: more }, `Show ${fmt(Math.min(120, all.length - shown))} more`));
+    };
+    more();
+    bodyNode = all.length ? grid : el("p", { class: "mx-empty", style: "padding:22px" }, "Nothing in this folder yet.");
+  }
+
+  const compareBtn = isDupes && all.length ? el("button", {
+    class: "mx-btn small" + (dupeCompare ? " solid" : ""),
+    "aria-pressed": dupeCompare,
+    onclick: () => { dupeCompare = !dupeCompare; rerender(); },
+  }, icon("images"), dupeCompare ? "Showing original" : "Show original") : null;
+
+  const selectBtn = !DEMO && S.sorted && all.length ? el("button", {
+    class: "mx-btn small" + (sel.on ? " solid" : ""),
+    "aria-pressed": sel.on,
+    onclick: () => { sel.on = !sel.on; if (!sel.on) sel.ids.clear(); rerender(); },
+  }, sel.on ? "Done selecting" : "Select") : null;
+
+  const selAllBtn = sel.on && all.length ? el("button", {
+    class: "mx-btn small ghost",
+    onclick: () => {
+      if (sel.ids.size === all.length) sel.ids.clear();
+      else all.forEach(i => sel.ids.add(i.id));
+      rerender();
+    },
+  }, sel.ids.size === all.length ? "Clear all" : "Select all") : null;
+
+  const delSelBtn = sel.on && sel.ids.size ? el("button", {
+    class: "mx-btn small danger-solid",
+    onclick: () => confirmAndDeletePhotos([...sel.ids], isDupes ? "dupes" : "category", folderName, () => {
+      sel.ids.clear();
+      sel.on = false;
+      rerender();
+    }),
+  }, icon("trash"), `Delete selected (${fmt(sel.ids.size)})`) : null;
+
   overlay(el("div", { class: "fb-scrim", onclick: e => e.target === e.currentTarget && closeAll() },
     el("div", { class: "fb-dialog wide", role: "dialog", "aria-label": c.label },
-      el("div", { class: "fb-head" }, el("h2", {}, c.emoji || "📁", ` ${c.label}`, el("span", { class: "mx-count" }, fmt(all.length))),
+      el("div", { class: "fb-head" }, el("h2", {}, c.emoji || "📁", ` ${c.label}`, el("span", { class: "mx-count" }, sel.on && sel.ids.size ? `${fmt(sel.ids.size)}/${fmt(all.length)}` : fmt(all.length))),
         el("div", { class: "acts" },
-          S.sorted && !DEMO && all.length ? el("button", { class: "mx-btn small danger", onclick: () => confirmAndDeleteFolder(c, isDupes ? "dupes" : "category", true) }, icon("trash"), isDupes ? "Delete all duplicates" : "Delete folder") : null,
-          S.sorted && !DEMO ? el("button", { class: "mx-btn small", onclick: () => api("/api/open", { folder: folderName }) }, icon("folder"), S.platform === "darwin" ? "Open in Finder" : "Open folder") : null,
+          compareBtn,
+          selectBtn,
+          selAllBtn,
+          delSelBtn,
+          !sel.on && S.sorted && !DEMO && all.length ? el("button", { class: "mx-btn small danger", onclick: () => confirmAndDeleteFolder(c, isDupes ? "dupes" : "category", true) }, icon("trash"), isDupes ? "Delete all duplicates" : "Delete folder") : null,
+          !sel.on && S.sorted && !DEMO ? el("button", { class: "mx-btn small", onclick: () => api("/api/open", { folder: folderName }) }, icon("folder"), S.platform === "darwin" ? "Open in Finder" : "Open folder") : null,
           el("button", { class: "mx-icon", onclick: closeAll, "aria-label": "Close" }, icon("x")))),
-      all.length ? grid : el("p", { class: "mx-empty", style: "padding:22px" }, "Nothing in this folder yet."))));
+      bodyNode)));
 }
 
 /* ---------- face recognition ("By person") view ---------- */
@@ -1025,8 +1152,10 @@ async function deletePersonFolder(p, closeModal = false) {
     toast(`Deleted ${fmt(res.deleted_files)} copied ${res.deleted_files === 1 ? "file" : "files"} from By Person/${p.label}. Originals untouched.`);
   } catch (e) {}
 }
-function openPerson(p, isSystem) {
+function openPerson(p, isSystem, selState = null) {
   const all = (p.photo_ids || []).map(id => byId[id]).filter(Boolean);
+  const sel = selState || { on: false, ids: new Set() };
+  const toggleId = id => { if (sel.ids.has(id)) sel.ids.delete(id); else sel.ids.add(id); openPerson(p, isSystem, sel); };
   const grid = el("div", { class: "browse" });
   const reopen = () => {
     const fresh = p.label === "_Other faces"
@@ -1034,31 +1163,58 @@ function openPerson(p, isSystem) {
       : p.label === "_No face detected"
         ? { label: p.label, photo_ids: facesData?.no_face_ids || [] }
         : facesData?.people?.find(x => x.label === p.label);
-    if (fresh && (fresh.photo_ids || []).length) openPerson(fresh, isSystem);
+    if (fresh && (fresh.photo_ids || []).length) openPerson(fresh, isSystem, sel);
     else closeAll();
     renderPeopleBoard();
   };
   all.forEach((it, k) => {
-    const tile = el("div", { class: "tile" },
-      el("button", { onclick: () => lightbox(all, k, { kind: "person", folder: p.label, reopenFolder: reopen }), "aria-label": it.name },
+    const picked = sel.ids.has(it.id);
+    const tile = el("div", { class: "tile" + (picked ? " is-picked" : "") },
+      el("button", { onclick: () => sel.on ? toggleId(it.id) : lightbox(all, k, { kind: "person", folder: p.label, reopenFolder: reopen }), "aria-label": it.name },
         el("img", { src: it.src, alt: "", loading: "lazy" })),
-      !DEMO && S.sorted ? el("button", {
+      sel.on ? el("button", {
+        class: "sel-check" + (picked ? " on" : ""),
+        "aria-label": `${picked ? "Deselect" : "Select"} ${it.name}`,
+        onclick: e => { e.stopPropagation(); toggleId(it.id); },
+      }, picked ? "✓" : "") : (!DEMO && S.sorted ? el("button", {
         class: "del-tile",
         title: `Remove ${it.name} from ${p.label}`,
         "aria-label": `Delete copy of ${it.name}`,
         onclick: e => { e.stopPropagation(); confirmAndDeletePhoto(it, "person", p.label, all, reopen); },
-      }, icon("trash")) : null);
+      }, icon("trash")) : null));
     grid.append(tile);
   });
   paintIcons(grid);
+  const selectBtn = !DEMO && S.sorted && all.length ? el("button", {
+    class: "mx-btn small" + (sel.on ? " solid" : ""),
+    "aria-pressed": sel.on,
+    onclick: () => { sel.on = !sel.on; if (!sel.on) sel.ids.clear(); openPerson(p, isSystem, sel); },
+  }, sel.on ? "Done selecting" : "Select") : null;
+  const selAllBtn = sel.on && all.length ? el("button", {
+    class: "mx-btn small ghost",
+    onclick: () => {
+      if (sel.ids.size === all.length) sel.ids.clear();
+      else all.forEach(i => sel.ids.add(i.id));
+      openPerson(p, isSystem, sel);
+    },
+  }, sel.ids.size === all.length ? "Clear all" : "Select all") : null;
+  const delSelBtn = sel.on && sel.ids.size ? el("button", {
+    class: "mx-btn small danger-solid",
+    onclick: () => confirmAndDeletePhotos([...sel.ids], "person", p.label, () => {
+      sel.ids.clear(); sel.on = false; reopen();
+    }),
+  }, icon("trash"), `Delete selected (${fmt(sel.ids.size)})`) : null;
   overlay(el("div", { class: "fb-scrim", onclick: e => e.target === e.currentTarget && closeAll() },
     el("div", { class: "fb-dialog wide", role: "dialog", "aria-label": p.label },
       el("div", { class: "fb-head" },
-        el("h2", {}, isSystem ? "📁" : "👤", ` ${p.label}`, el("span", { class: "mx-count" }, fmt(all.length))),
+        el("h2", {}, isSystem ? "📁" : "👤", ` ${p.label}`, el("span", { class: "mx-count" }, sel.on && sel.ids.size ? `${fmt(sel.ids.size)}/${fmt(all.length)}` : fmt(all.length))),
         el("div", { class: "acts" },
-          !isSystem ? el("button", { class: "mx-btn small", onclick: () => renamePerson(p, true) }, icon("pencil"), "Rename") : null,
-          S.sorted ? el("button", { class: "mx-btn small danger", onclick: () => deletePersonFolder(p, true) }, icon("trash"), "Delete folder") : null,
-          S.sorted ? el("button", { class: "mx-btn small", onclick: () => api("/api/open", { folder: `By Person/${p.label}` }) }, icon("folder"), S.platform === "darwin" ? "Open in Finder" : "Open folder") : null,
+          selectBtn,
+          selAllBtn,
+          delSelBtn,
+          !sel.on && !isSystem ? el("button", { class: "mx-btn small", onclick: () => renamePerson(p, true) }, icon("pencil"), "Rename") : null,
+          !sel.on && S.sorted ? el("button", { class: "mx-btn small danger", onclick: () => deletePersonFolder(p, true) }, icon("trash"), "Delete folder") : null,
+          !sel.on && S.sorted ? el("button", { class: "mx-btn small", onclick: () => api("/api/open", { folder: `By Person/${p.label}` }) }, icon("folder"), S.platform === "darwin" ? "Open in Finder" : "Open folder") : null,
           el("button", { class: "mx-icon", onclick: closeAll, "aria-label": "Close" }, icon("x")))),
       all.length ? grid : el("p", { class: "mx-empty", style: "padding:22px" }, "No photos in this group."))));
 }
@@ -1082,7 +1238,23 @@ let lbKeys = () => {};
 function lightbox(list, i, ctx = null) {
   const it = list[i];
   const full = DEMO ? it.src : `/api/file/${it.id}`;
-  const media = it.kind === "video" && !DEMO ? el("video", { src: full, controls: true, autoplay: true, playsinline: true, poster: it.src }) : el("img", { src: full, alt: it.name });
+  const dInfo = it.dupe ? dupeInfo[it.id] : null;
+  const kept = dInfo ? byId[dInfo.keepId] : null;
+  const comparing = !!(kept && ctx && ctx.compare);
+  const mediaEl = obj => obj.kind === "video" && !DEMO
+    ? el("video", { src: `/api/file/${obj.id}`, controls: true, autoplay: obj === it, playsinline: true, poster: obj.src })
+    : el("img", { src: DEMO ? obj.src : `/api/file/${obj.id}`, alt: obj.name });
+
+  const mediaWrap = comparing
+    ? el("div", { class: "media compare" },
+        el("div", { class: "lb-pane" },
+          el("div", { class: "lb-cap" }, el("span", { class: "dup-badge keep" }, "Original kept"), el("b", {}, `#${kept.id} ${kept.name}`), el("span", { class: "path", title: kept.path }, kept.path)),
+          mediaEl(kept)),
+        el("div", { class: "lb-pane" },
+          el("div", { class: "lb-cap" }, el("span", { class: "dup-badge " + (dInfo.type || "exact") }, `Duplicate · ${dInfo.type || "exact"}`), el("b", {}, `#${it.id} ${it.name}`), el("span", { class: "path", title: it.path }, it.path)),
+          mediaEl(it)))
+    : el("div", { class: "media" }, mediaEl(it));
+
   const move = el("select", { class: "mx-select", "aria-label": "Move to folder", onchange: async e => {
     const key = e.target.value;
     try { await api("/api/move", { id: it.id, key }); } catch (err) { return; }
@@ -1090,6 +1262,13 @@ function lightbox(list, i, ctx = null) {
     toast(`Moved to ${catBy[key].label}. It moves on disk the next time you sort.`);
     fillStatic(); showDone(false);
   } }, cats.filter(c => c.kind === it.kind).map(c => el("option", { value: c.key, selected: c.key === it.cat }, `${c.emoji || ""} ${c.label}`)));
+
+  const compareBtn = kept ? el("button", {
+    class: "mx-btn small" + (comparing ? " solid" : ""),
+    "aria-pressed": comparing,
+    onclick: () => lightbox(list, i, { ...(ctx || {}), compare: !comparing }),
+  }, icon("images"), comparing ? "Hide original" : "Show original") : null;
+
   const delPhotoBtn = !DEMO && S.sorted && ctx ? el("button", {
     class: "mx-btn small danger",
     onclick: () => confirmAndDeletePhoto(it, ctx.kind, ctx.folder, list, () => {
@@ -1097,15 +1276,21 @@ function lightbox(list, i, ctx = null) {
       document.removeEventListener("keydown", lbKeys);
       if (ctx.reopenFolder) ctx.reopenFolder();
     }),
-  }, icon("trash"), "Delete copy") : null;
+  }, icon("trash"), ctx.kind === "dupes" ? "Delete duplicate only" : "Delete copy") : null;
+
+  const infoText = kept
+    ? `#${it.id} · ${size(it.bytes)} · kept is #${kept.id} (${kept.name}) · ${i + 1} of ${fmt(list.length)}`
+    : `#${it.id} · ${size(it.bytes)}${it.taken ? " · " + new Date(it.taken * 1000).toLocaleDateString() : ""} · ${i + 1} of ${fmt(list.length)}`;
+
   const box = el("div", { class: "lightbox", role: "dialog", "aria-label": it.name },
-    el("div", { class: "media" }, media),
+    mediaWrap,
     el("div", { class: "bar" },
-      el("b", {}, it.name), el("small", {}, `${size(it.bytes)}${it.taken ? " · " + new Date(it.taken * 1000).toLocaleDateString() : ""} · ${i + 1} of ${fmt(list.length)}`),
+      el("b", {}, it.name), el("small", { title: it.path }, infoText),
       el("span", { class: "spacer" }),
+      compareBtn,
       el("small", {}, "Move to"), move,
       delPhotoBtn,
-      DEMO ? null : el("button", { class: "mx-btn small", onclick: () => api("/api/open", { id: it.id }) }, icon("reveal"), "Show original")),
+      DEMO ? null : el("button", { class: "mx-btn small", onclick: () => api("/api/open", { id: it.id }) }, icon("reveal"), kept ? "Open file location" : "Show original")),
     el("button", { class: "nav prev", "aria-label": "Previous", onclick: () => i > 0 && lightbox(list, i - 1, ctx) }, icon("left")),
     el("button", { class: "nav next", "aria-label": "Next", onclick: () => i < list.length - 1 && lightbox(list, i + 1, ctx) }, icon("right")),
     el("button", { class: "mx-icon close", "aria-label": "Close", onclick: () => { box.remove(); document.removeEventListener("keydown", lbKeys); } }, icon("x")));
@@ -1172,7 +1357,7 @@ async function init() {
 function openConnectModal(initialTab = null) {
   const cfg = S.config || {};
   let tab = initialTab || (["ollama", "clip"].includes(S.label_backend) ? "opensource" : (S.label_backend === "claude" ? "claude" : "agy"));
-  let osMode = (cfg.provider === "clip" || (S.clip_ok && !S.ollama_ok)) ? "clip" : "ollama";
+  let osMode = (cfg.provider === "ollama") ? "ollama" : "clip";
   const form = {
     agy_model: cfg.agy_model || "gemini-4-hydrogen-low",
     claude_model: cfg.claude_model || "sonnet",
@@ -1260,8 +1445,8 @@ function openConnectModal(initialTab = null) {
           el("span", { class: "note", style: "margin:0" }, "Run /login in the terminal once if prompted.")));
     } else {
       fields.append(el("div", { class: "mx-seg conn-subtabs" },
-        el("button", { "aria-pressed": osMode === "ollama", onclick: () => { osMode = "ollama"; render(); } }, "Ollama (Vision LLM)"),
-        el("button", { "aria-pressed": osMode === "clip", onclick: () => { osMode = "clip"; render(); } }, "Offline CLIP (Zero-shot)")));
+        el("button", { "aria-pressed": osMode === "clip", onclick: () => { osMode = "clip"; render(); } }, "Offline CLIP (Fast)"),
+        el("button", { "aria-pressed": osMode === "ollama", onclick: () => { osMode = "ollama"; render(); } }, "Ollama (Vision LLM)")));
       if (osMode === "ollama") {
         const host = el("input", { class: "field", value: form.ollama_host, placeholder: "http://127.0.0.1:11434", oninput: e => form.ollama_host = e.target.value });
         const model = el("input", { class: "field", value: form.ollama_model, placeholder: "llava", oninput: e => form.ollama_model = e.target.value });
@@ -1269,16 +1454,20 @@ function openConnectModal(initialTab = null) {
           el("label", { class: "row-lbl" }, "Ollama server URL", host),
           el("label", { class: "row-lbl" }, "Vision model name", model)),
           el("p", { class: "note" }, S.ollama_ok
-            ? (S.ollama_models?.length ? `Installed models: ${S.ollama_models.join(", ")}. Missing models are pulled automatically in background.` : "Ollama is running. Clicking Setup will pull this model in the background.")
+            ? (S.ollama_models?.length ? `Installed models: ${S.ollama_models.join(", ")}. Tip: moondream is much faster than llava (7B) on 4 GB GPUs.` : "Ollama is running. Clicking Setup will pull this model in the background.")
             : S.ollama_cli
               ? "Ollama is installed. Clicking the button below starts Ollama and pulls this model in the background."
               : "Not installed yet — clicking the button below installs Ollama, starts it, and pulls this model automatically in the background (uses winget / official installer)."));
       } else {
-        const model = el("input", { class: "field", value: form.clip_model, placeholder: "openai/clip-vit-base-patch32", oninput: e => form.clip_model = e.target.value });
-        fields.append(el("label", { class: "row-lbl" }, "Hugging Face CLIP model", model),
+        const modelSel = el("select", { class: "field", onchange: e => form.clip_model = e.target.value },
+          [
+            ["openai/clip-vit-base-patch32", "clip-vit-base-patch32 (Fast · ~600 MB · Recommended)"],
+            ["openai/clip-vit-large-patch14", "clip-vit-large-patch14 (Higher accuracy · ~1.7 GB)"],
+          ].map(([val, lbl]) => el("option", { value: val, selected: form.clip_model === val }, lbl)));
+        fields.append(el("label", { class: "row-lbl" }, "Offline CLIP model (open-source, zero login)", modelSel),
           el("p", { class: "note" }, S.clip_ok
-            ? "PyTorch + Transformers already installed. Works 100% offline with zero login."
-            : "Clicking Setup & connect installs PyTorch + Transformers (~1–2 min) in the background, then runs offline with zero login."));
+            ? "Ready! Offline CLIP runs ~100× faster than llava (~1–2 min for 1,600 photos) with zero login or API key."
+            : "Clicking Install CLIP & run installs PyTorch + Transformers in the background (~1–2 min), downloads the model once, and sorts offline ~100× faster than llava."));
       }
     }
 
@@ -1321,6 +1510,92 @@ function openConnectModal(initialTab = null) {
         el("button", { class: "mx-btn ghost", onclick: close }, "Close"),
         el("button", { class: "mx-btn solid", disabled: busy, onclick: submitConnect }, btnText)),
     ].filter(Boolean));
+    paintIcons(dialog);
+  };
+
+  render();
+  overlay(scrim);
+}
+
+function openGooglePhotosModal() {
+  let gp = S.gphotos || {};
+  let showAdv = false;
+  let authTab = gp.mode === "local" ? "local" : "relay";
+  const form = { relay_url: gp.relay_url || "", client_id: "", client_secret: "", credentials_json: "", dest: "", full_res: false };
+  const dialog = el("div", { class: "fb-dialog", role: "dialog", "aria-label": "Google Photos", style: "width:min(540px,100%)" });
+  const scrim = el("div", { class: "fb-scrim", onclick: e => { if (e.target === scrim) close(); } }, dialog);
+  const close = () => scrim.remove();
+
+  const startAutoPipeline = async () => {
+    try {
+      if (showAdv) {
+        const cfgPayload = authTab === "relay"
+          ? { mode: "relay", relay_url: form.relay_url.trim(), save_only: true }
+          : { mode: "local", client_id: form.client_id, client_secret: form.client_secret, credentials_json: form.credentials_json, save_only: true };
+        if (authTab === "relay" && form.relay_url.trim()) await api("/api/gphotos/setup", cfgPayload);
+        if (authTab === "local" && (form.client_id || form.credentials_json)) await api("/api/gphotos/setup", cfgPayload);
+      }
+      const res = await api("/api/gphotos/start", { dest: form.dest.trim(), full_res: form.full_res });
+      S = res.state || S;
+      close();
+      beginRunning();
+      toast(gp.connected
+        ? "Select your photos in Google Photos — everything else runs automatically!"
+        : "Sign in & select your photos — downloading, scanning, and sorting run automatically!");
+    } catch (e) {}
+  };
+
+  const doDisconnect = async () => {
+    try {
+      gp = await api("/api/gphotos/disconnect", {});
+      S.gphotos = gp;
+      render();
+      toast("Disconnected from Google Photos.");
+    } catch (e) {}
+  };
+
+  const render = () => {
+    const body = el("div", { class: "conn-form" });
+    body.append(...[
+      el("div", { class: "gp-status-line" },
+        el("span", { class: "conn-dot " + (gp.connected ? "ok" : "warn") }),
+        el("b", {}, gp.connected ? "Google Photos connected" : "One-click Google Photos sorting")),
+      el("p", { class: "note", style: "margin:0" }, gp.connected
+        ? "Click below to pick your photos/albums. Downloading (6 parallel threads), scanning, duplicate detection, and AI sorting run automatically in the background."
+        : "Click once below — the backend automatically signs you in, opens Google Photos to pick your photos/albums, streams & scans concurrently, checks duplicates, labels everything, and builds your sorted folders."),
+      el("label", { class: "row-lbl" }, "Output folder for sorted copies (optional)",
+        el("input", { class: "field", value: form.dest, placeholder: "~/Pictures/Google Photos (sorted)", oninput: e => form.dest = e.target.value })),
+      el("div", { class: "conn-checks" },
+        el("label", {}, el("input", { type: "checkbox", checked: !form.full_res, onchange: e => form.full_res = !e.target.checked }),
+          "Fast preview mode (recommended — 50× faster, skips 100+ MB video downloads)")),
+      gp.total ? el("div", { class: "gp-metrics" },
+        el("span", { class: "gp-pill" }, "Last run: ", el("b", {}, `${fmt(gp.downloaded)}/${fmt(gp.total)}`), " downloaded"),
+        el("span", { class: "gp-pill" }, el("b", {}, `${fmt(gp.processed)}/${fmt(gp.total)}`), " scanned")) : null,
+      el("button", { class: "adv-toggle", style: "margin:4px auto 0", "aria-expanded": showAdv, onclick: () => { showAdv = !showAdv; render(); } },
+        "Advanced (custom relay / own OAuth app)", icon("down")),
+      showAdv ? el("div", { style: "display:flex;flex-direction:column;gap:8px;padding-top:6px;border-top:1px solid var(--hair)" },
+        el("div", { class: "mx-seg conn-subtabs" },
+          el("button", { "aria-pressed": authTab === "relay", onclick: () => { authTab = "relay"; render(); } }, "Cloudflare Relay"),
+          el("button", { "aria-pressed": authTab === "local", onclick: () => { authTab = "local"; render(); } }, "Own OAuth App")),
+        authTab === "relay"
+          ? el("label", { class: "row-lbl" }, "Worker Relay URL",
+              el("input", { class: "field", value: form.relay_url, placeholder: "https://claude-photo-organizer-oauth-relay.div-dixit192.workers.dev", oninput: e => form.relay_url = e.target.value }))
+          : el("div", { style: "display:flex;flex-direction:column;gap:8px" },
+              el("div", { class: "two" },
+                el("label", { class: "row-lbl" }, "OAuth Client ID", el("input", { class: "field", value: form.client_id, placeholder: gp.client_id_hint || "123456.apps.googleusercontent.com", oninput: e => form.client_id = e.target.value })),
+                el("label", { class: "row-lbl" }, "OAuth Client Secret", el("input", { class: "field", type: "password", value: form.client_secret, placeholder: "GOCSPX-…", oninput: e => form.client_secret = e.target.value }))),
+              el("label", { class: "row-lbl" }, "Or paste credentials.json", el("textarea", { class: "gp-textarea", value: form.credentials_json, placeholder: '{"installed":{"client_id":"...","client_secret":"..."}}', oninput: e => form.credentials_json = e.target.value })))) : null,
+    ].filter(Boolean));
+
+    dialog.replaceChildren(
+      el("div", { class: "fb-head" }, el("h2", {}, icon("images"), " Google Photos"), el("button", { class: "mx-icon", onclick: close, "aria-label": "Close" }, icon("x"))),
+      body,
+      el("div", { class: "fb-foot" }, ...[
+        gp.connected ? el("button", { class: "mx-btn small ghost", onclick: doDisconnect }, "Disconnect") : null,
+        el("span", { class: "spacer" }),
+        el("button", { class: "mx-btn ghost", onclick: close }, "Close"),
+        el("button", { class: "mx-btn solid", onclick: startAutoPipeline }, icon("images"), gp.connected ? "Pick photos & sort" : "Continue with Google Photos"),
+      ].filter(Boolean)));
     paintIcons(dialog);
   };
 

@@ -11,6 +11,7 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(__file__))
 from common import CATEGORIES, DATA, IMG, JEV_OUT, LABELS, ROOT, VID, WORK, load, save
+import gphotos
 
 PORT = int(os.environ.get("PORT", 8765))
 DASH = os.path.join(ROOT, "dashboard")
@@ -197,6 +198,7 @@ def state():
         "ollama_models": ollama_models[:12],
         "clip_ok": clip_ok,
         "label_backend": active,
+        "gphotos": gphotos.status_summary(),
         "can_pick": sys.platform == "darwin" or sys.platform.startswith("win") or bool(shutil.which("zenity")),
         "overrides": len(load(OVERRIDES, {})),
         "job": {k: job[k] for k in ("step", "running", "code", "phase", "phases", "done", "total", "started", "phase_started", "timings")}
@@ -787,6 +789,102 @@ def delete_sorted(args):
         save(inv_path, [r for r in inv if r["id"] != pid])
         return {"deleted_files": deleted_files, "freed_bytes": freed_bytes, "state": state()}
 
+    if mode == "photos":
+        ids = sorted({int(x) for x in (args.get("ids") or [])})
+        if not ids:
+            raise ValueError("Select at least one photo to delete.")
+        kind = args.get("kind") or "category"
+        folder = args.get("folder") or ""
+        inv = load(inv_path, [])
+        by_id = {r["id"]: r for r in inv}
+        targets = [by_id[i] for i in ids if i in by_id]
+        if not targets:
+            raise ValueError("Selected photos were not found in library.")
+
+        if kind == "person":
+            meta = load(faces_path)
+            if not meta:
+                raise ValueError("No face groups found.")
+            dest = meta.get("dest") or os.path.join(sorted_root, "By Person")
+            person_dir = _resolve_inside(sorted_root, os.path.join(os.path.relpath(dest, sorted_root), folder))
+            del_names = set()
+            for rec in targets:
+                target = _resolve_inside(sorted_root, os.path.join(os.path.relpath(person_dir, sorted_root), rec["name"]))
+                cnt, b = _safe_remove_file(target)
+                deleted_files += cnt
+                freed_bytes += b
+                del_names.add(rec["name"])
+            _prune_empty_dirs(sorted_root, person_dir)
+            id_set = set(ids)
+            if folder == "_Other faces":
+                meta["other_photo_ids"] = [i for i in meta.get("other_photo_ids", []) if i not in id_set]
+            elif folder == "_No face detected":
+                meta["no_face_ids"] = [i for i in meta.get("no_face_ids", []) if i not in id_set]
+            else:
+                for p in meta.get("people", []):
+                    if p["label"] == folder:
+                        p["photo_ids"] = [i for i in p.get("photo_ids", []) if i not in id_set]
+                        p["photo_count"] = len(p["photo_ids"])
+            save(faces_path, meta)
+            _rewrite_csv(os.path.join(dest, "faces.csv"),
+                         lambda r: not (r["file"] in del_names and folder in [x.strip() for x in r["folders"].split(";")]))
+            return {"deleted_files": deleted_files, "freed_bytes": freed_bytes, "state": state()}
+
+        import csv as _csv
+        rel_dir = "_Review/duplicates" if kind == "dupes" else folder
+        folder_abs = _resolve_inside(sorted_root, rel_dir)
+        dupes = load(dupes_path, [])
+        if kind == "dupes":
+            allowed_dupe_ids = {i for g in dupes for i in g.get("dupes", [])}
+            targets = [r for r in targets if r["id"] in allowed_dupe_ids]
+            if not targets:
+                raise ValueError("Selected photos are not duplicate copies.")
+        orig_norms = {os.path.normcase(os.path.abspath(r["path"])) for r in targets}
+        id_set = {r["id"] for r in targets}
+
+        matched_rels = []
+        if os.path.isfile(sorted_csv):
+            with open(sorted_csv, encoding="utf-8") as f:
+                for row in _csv.DictReader(f):
+                    if os.path.normcase(os.path.abspath(row["original_path"])) in orig_norms:
+                        if kind == "dupes":
+                            rel_norm = row["file"].replace("\\", "/")
+                            if not rel_norm.startswith("_Review/duplicates/"):
+                                continue
+                        matched_rels.append(row["file"])
+        if matched_rels:
+            for rel in matched_rels:
+                target = _resolve_inside(sorted_root, rel)
+                cnt, b = _safe_remove_file(target)
+                deleted_files += cnt
+                freed_bytes += b
+                _prune_empty_dirs(sorted_root, os.path.dirname(target))
+        else:
+            for rec in targets:
+                target = _resolve_inside(sorted_root, os.path.join(rel_dir, rec["name"]))
+                cnt, b = _safe_remove_file(target)
+                deleted_files += cnt
+                freed_bytes += b
+            _prune_empty_dirs(sorted_root, folder_abs)
+
+        _rewrite_csv(sorted_csv, lambda r: os.path.normcase(os.path.abspath(r["original_path"])) not in orig_norms)
+        _rewrite_csv(dupes_csv, lambda r: os.path.normcase(os.path.abspath(r["duplicate_path"])) not in orig_norms)
+
+        new_dupes = []
+        for g in dupes:
+            rem = [i for i in g["dupes"] if i not in id_set]
+            if rem and g["keep"] not in id_set:
+                g["dupes"] = rem
+                new_dupes.append(g)
+        save(dupes_path, new_dupes)
+
+        labels = load(labels_path, {})
+        for pid in id_set:
+            labels.pop(str(pid), None)
+        save(labels_path, labels)
+        save(inv_path, [r for r in inv if r["id"] not in id_set])
+        return {"deleted_files": deleted_files, "freed_bytes": freed_bytes, "state": state()}
+
     if mode == "folder":
         kind = args.get("kind") or "category"
         folder = args.get("folder") or ""
@@ -873,6 +971,134 @@ def delete_sorted(args):
     raise ValueError("Unknown delete mode.")
 
 
+def start_gphotos_setup(args):
+    """Save Cloudflare Relay URL OR local OAuth credentials, then launch loopback PKCE OAuth flow."""
+    mode = (args.get("mode") or "").strip().lower()
+    if mode == "relay" or args.get("relay_url"):
+        gphotos.save_relay_url(args.get("relay_url", ""))
+    else:
+        if mode == "local":
+            gphotos.save_relay_url("")
+        cid = (args.get("client_id") or "").strip()
+        csec = (args.get("client_secret") or "").strip()
+        raw = (args.get("credentials_json") or "").strip()
+        if cid or csec or raw or not gphotos.load_creds():
+            if not raw and cid and not csec:
+                saved = gphotos.load_creds()
+                if saved and saved.get("client_id") == cid:
+                    csec = saved["client_secret"]
+            gphotos.save_client_credentials(client_id=cid, client_secret=csec, raw_json=raw)
+    if args.get("save_only"):
+        return gphotos.status_summary()
+
+    def _auth_worker():
+        try:
+            gphotos.start_oauth_flow(timeout=180, open_browser=True)
+        except Exception as e:
+            gphotos._update_status(stage=None, error=str(e))
+
+    threading.Thread(target=_auth_worker, daemon=True).start()
+    time.sleep(0.25)  # give callback server a moment to populate auth_url
+    return gphotos.status_summary()
+
+
+def start_gphotos_pipeline(args):
+    """Single automatic pipeline: (sign in if needed) -> pick -> stream+scan -> dupes -> label -> apply."""
+    dest = (args.get("dest") or "").strip()
+    if not dest:
+        dest = os.path.join(os.path.expanduser("~"), "Pictures", "Google Photos (sorted)")
+    cfg = load_config()
+    labeler = resolve_provider(cfg) or "agy"
+    if labeler == "ollama":
+        ok, models = ollama_status(cfg.get("ollama_host"))
+        if not ok or not models:
+            raise ValueError("Ollama isn't ready yet. Click Connect AI in the top bar first.")
+    elif labeler == "clip" and not has_clip():
+        raise ValueError("Offline CLIP isn't installed yet. Click Connect AI in the top bar first.")
+    elif labeler == "agy" and not find_agy():
+        raise ValueError("Connect Antigravity, Claude, or Open Source using Connect AI first.")
+    elif labeler == "claude" and not shutil.which("claude"):
+        raise ValueError("Claude Code isn't installed. Connect another provider in Connect AI first.")
+
+    need_auth = not bool(gphotos.load_token())
+    env = provider_env(cfg, force_provider=labeler)
+    phases = (["gphotos_auth"] if need_auth else []) + ["gphotos_pick", "gphotos_stream", "dupes", "label", "apply"]
+
+    def body():
+        session = None
+        token = None
+
+        def fail(code):
+            job.update(running=False, code=code)
+
+        try:
+            # 1) Automatically sign in with Google if not already connected
+            if need_auth:
+                job.update(phase="gphotos_auth", done=0, total=0, phase_started=time.time())
+                job["log"].append("Opening Google sign-in in your browser…")
+                gphotos.start_oauth_flow(timeout=180, open_browser=True)
+                job["log"].append("Google Photos signed in! Opening photo picker automatically…")
+                job["timings"]["gphotos_auth"] = round(time.time() - job["phase_started"], 1)
+
+            token = gphotos.get_access_token()
+
+            # 2) Immediately open Google Photos Picker and wait for selection
+            job.update(phase="gphotos_pick", done=0, total=0, phase_started=time.time())
+            session = gphotos.create_session(token)
+            job["log"].append(f"Opened Google Photos Picker: {session['pickerUri']}")
+            import webbrowser
+            webbrowser.open(session["pickerUri"])
+            job["log"].append("Select your photos/albums in Google Photos and click Done…")
+            gphotos.poll_session(session["id"], token)
+            items = gphotos.list_media_items(session["id"], token)
+            job["log"].append(f"Selected {len(items)} items from Google Photos.")
+            job["timings"]["gphotos_pick"] = round(time.time() - job["phase_started"], 1)
+
+            # 3) Concurrent download + immediate scan/hash/thumbnail pipeline
+            clear_library()
+            job.update(phase="gphotos_stream", done=0, total=len(items), phase_started=time.time())
+
+            def on_prog(processed, total, downloaded, skipped):
+                job["done"] = processed
+                job["total"] = total
+                if (processed + downloaded) == 1 or (processed % 10 == 0 and processed > 0) or processed == total:
+                    job["log"].append(f"Streamed: {downloaded}/{total} downloaded · {processed}/{total} scanned ({skipped} skipped)")
+
+            gphotos.download_and_scan(
+                items, token, session_id=session["id"],
+                dl_workers=int(args.get("workers") or 12),
+                proc_workers=6,
+                fast_mode=not bool(args.get("full_res", False)),
+                log_fn=lambda m: job["log"].append(m),
+                progress_fn=on_prog,
+            )
+            job["timings"]["gphotos_stream"] = round(time.time() - job["phase_started"], 1)
+        except Exception as e:
+            job["log"].append(f"Google Photos error: {e}")
+            gphotos._update_status(stage=None, error=str(e))
+            return fail(1)
+        finally:
+            if session and token:
+                gphotos.delete_session(session["id"], token)
+
+        # 4) Seamlessly run dupes -> label -> apply
+        if run_phase("dupes", [os.path.join(SCRIPTS, "dupes.py")], env=env):
+            return fail(1)
+        os.makedirs(LABELS, exist_ok=True)
+        save(os.path.join(LABELS, ".categories"), categories_fingerprint())
+        if run_phase("label", label_cmd_for(labeler), env=env):
+            total = len(load(os.path.join(DATA, "inventory.json"), []))
+            if not total or len(live_labels()) < 0.95 * total:
+                return fail(1)
+            job["log"].append("A few files could not be labelled; they go to the catch-all folders.")
+        if run_phase("apply", [os.path.join(SCRIPTS, "apply.py"), dest], env=env):
+            return fail(1)
+        job.update(running=False, code=0, phase="done")
+
+    start_job("sort", phases, body)
+    return {"started": True, "dest": dest, "state": state()}
+
+
 def open_path(path, reveal=False):
     if sys.platform == "darwin":
         subprocess.run(["open", "-R", path] if reveal else ["open", path])
@@ -938,6 +1164,8 @@ class H(SimpleHTTPRequestHandler):
             return self.send_json(state())
         if u.path == "/api/labels":
             return self.send_json(live_labels())
+        if u.path == "/api/gphotos/status":
+            return self.send_json(gphotos.status_summary())
         m = re.match(r"^/api/file/(\d+)$", u.path)
         if m:
             return self.send_original(int(m.group(1)))
@@ -1032,6 +1260,12 @@ class H(SimpleHTTPRequestHandler):
                 return self.send_json(connect_provider(body))
             elif p == "/api/claude-login":
                 return self.send_json(open_claude_login())
+            elif p == "/api/gphotos/setup":
+                return self.send_json(start_gphotos_setup(body))
+            elif p == "/api/gphotos/pick" or p == "/api/gphotos/start":
+                return self.send_json(start_gphotos_pipeline(body))
+            elif p == "/api/gphotos/disconnect":
+                return self.send_json(gphotos.disconnect())
             elif p == "/api/delete":
                 return self.send_json(delete_sorted(body))
             elif p == "/api/open":

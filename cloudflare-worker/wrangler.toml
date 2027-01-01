@@ -1,0 +1,23 @@
+name = "claude-photo-organizer-oauth-relay"
+main = "src/index.js"
+compatibility_date = "2027-01-01"
+
+[observability]
+enabled = true
+
+[observability.traces]
+enabled = true
+
+# Free tier: 100,000 requests/day, commercial use allowed, $0/month.
+# Optional aggregate/user login stats:
+#   1. Run: npx wrangler kv namespace create USAGE_KV
+#   2. Uncomment the block below and paste the returned id:
+#
+[[kv_namespaces]]
+binding = "USAGE_KV"
+id = "9e92f3c03756490fad996b9e794e9f86"
+
+# Privacy-first default: keep TRACK_USERS = "false" (aggregate counts only).
+# Set to "true" ONLY if you add a Privacy Policy disclosing email collection.
+[vars]
+TRACK_USERS = "false"

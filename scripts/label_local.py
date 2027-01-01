@@ -154,10 +154,18 @@ def run_clip(inv, cats):
     model = CLIPModel.from_pretrained(CLIP_MODEL).to(device)
     model.eval()
 
+    def to_tensor(out):
+        if hasattr(out, "norm"):
+            return out
+        if hasattr(out, "pooler_output") and out.pooler_output is not None:
+            return out.pooler_output
+        return out[0]
+
     os.makedirs(LABELS, exist_ok=True)
     t0 = time.time()
     done = 0
     chunk_idx = 0
+    batch_size = 32 if device == "cuda" else 16
 
     for kind in ("photo", "video"):
         subset = [r for r in inv if r["kind"] == kind]
@@ -169,10 +177,9 @@ def run_clip(inv, cats):
 
         with torch.no_grad():
             text_inputs = processor(text=prompts, return_tensors="pt", padding=True, truncation=True).to(device)
-            text_embeds = model.get_text_features(**text_inputs)
+            text_embeds = to_tensor(model.get_text_features(**text_inputs))
             text_embeds = text_embeds / text_embeds.norm(p=2, dim=-1, keepdim=True)
 
-        batch_size = 16
         for start in range(0, len(subset), batch_size):
             batch = subset[start:start + batch_size]
             imgs, valid_recs = [], []
@@ -191,7 +198,7 @@ def run_clip(inv, cats):
             if imgs:
                 with torch.no_grad():
                     img_inputs = processor(images=imgs, return_tensors="pt").to(device)
-                    img_embeds = model.get_image_features(**img_inputs)
+                    img_embeds = to_tensor(model.get_image_features(**img_inputs))
                     img_embeds = img_embeds / img_embeds.norm(p=2, dim=-1, keepdim=True)
                     sims = (img_embeds @ text_embeds.T).cpu().tolist()
                 for r, row in zip(valid_recs, sims):
@@ -201,7 +208,10 @@ def run_clip(inv, cats):
             save(os.path.join(LABELS, f"local_{chunk_idx:03d}.json"), chunk)
             chunk_idx += 1
             done += len(batch)
+            rate = done / max(0.1, time.time() - t0)
             print(f"PROGRESS {done} {len(inv)}", flush=True)
+            if done % 64 == 0 or done == len(inv):
+                print(f"  CLIP: {done}/{len(inv)} labelled ({rate:.1f} files/s)", flush=True)
 
     print(f"Done in {time.time() - t0:.0f}s: {done} labelled locally with CLIP ({CLIP_MODEL}).", flush=True)
 
